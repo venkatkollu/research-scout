@@ -23,6 +23,7 @@ from typing import Any, Iterable
 
 from . import campaigns, connectors
 from .agents import campaign_copy
+from .autonomy import outbox, policy, unsubscribe
 from .core import mailer
 from .core.local import get_prefs
 
@@ -229,8 +230,8 @@ def start_sending(campaign_id: str, *, limit: int = 0) -> dict[str, Any]:
     approved.sort(key=lambda message: message["created_at"])
     state_dict: dict[str, Any] = {
         "running": True, "total": len(approved), "done": 0, "sent": 0, "failed": 0,
-        "skipped": 0, "started": time.time(), "error": None, "log": [],
-        "stopped_at": None,
+        "skipped": 0, "needs_review": 0, "dry_run": 0, "started": time.time(),
+        "error": None, "log": [], "stopped_at": None,
     }
     _SEND_STATES[campaign_id] = state_dict
     _spawn(_send_loop(campaign_id, approved, state_dict))
@@ -257,23 +258,35 @@ async def _send_loop(
                     )
                     break
 
-                cap = int(config.get("daily_cap") or 0)
-                if cap and campaigns.sent_today(campaign_id) >= cap:
-                    state_dict["stopped_at"] = "daily_cap"
-                    state_dict["log"].append(
-                        f"Stopped: the daily cap of {cap} is reached. "
-                        "Raise it in campaign settings to continue."
-                    )
-                    break
-
                 contact = campaigns.get_contact(campaign_id, message["contact_id"])
-                if not contact or contact["status"] in (
-                    "replied", "bounced", "opted_out", "do_not_contact"
-                ) or campaigns.is_suppressed(contact["email"]):
-                    campaigns.cancel_pending_drafts(
-                        campaign_id, message["contact_id"], "contact no longer contactable"
-                    )
+                if not contact:
                     state_dict["skipped"] += 1
+                    continue
+
+                # Safety gate: kill switch, dry-run, caps, warm-up, cooldown,
+                # country policy, suppression, opt-out line. Everything is audited.
+                decision = policy.policy_check(
+                    campaign=campaign, contact=contact, message=message, config=config,
+                )
+                if not decision["allow"]:
+                    reason = str(decision.get("reason") or "policy")
+                    if decision.get("decision") == "dry_run":
+                        state_dict["dry_run"] += 1
+                        state_dict["log"].append(
+                            f"[dry-run] would send {message['kind']} to {contact['email']}"
+                        )
+                        continue
+                    state_dict["skipped"] += 1
+                    state_dict["log"].append(f"{contact['name']}: skipped ({reason})")
+                    if reason in ("kill_switch", "daily_cap", "domain_cap") or reason.startswith("auto_paused"):
+                        state_dict["stopped_at"] = reason
+                        break
+                    if contact["status"] in (
+                        "replied", "bounced", "opted_out", "do_not_contact"
+                    ) or campaigns.is_suppressed(contact["email"]):
+                        campaigns.cancel_pending_drafts(
+                            campaign_id, message["contact_id"], "contact no longer contactable"
+                        )
                     continue
 
                 if not campaigns.mark_sending(message["id"]):
@@ -281,6 +294,19 @@ async def _send_loop(
                     continue
 
                 in_reply_to, references = _threading(campaign_id, contact["id"], message)
+                sender_from = config.get("sender_email") or ""
+                rfc_id = mailer.new_message_id(sender_from or "research-scout@localhost")
+                # Persist message + Message-ID before touching the transport.
+                entry = outbox.prepare(
+                    campaign_id=campaign_id, contact_id=contact["id"],
+                    message_row_id=message["id"], to_email=contact["email"],
+                    subject=message["subject"], body=message["body"],
+                    rfc_message_id=rfc_id, in_reply_to=in_reply_to, references=references,
+                )
+                outbox.mark_sending(entry["id"])
+                list_unsubscribe = unsubscribe.header_value(
+                    contact["email"], sender_email=sender_from
+                )
                 try:
                     rfc_id = await connectors.send_mail(
                         to_email=contact["email"],
@@ -288,29 +314,62 @@ async def _send_loop(
                         subject=message["subject"],
                         body=message["body"],
                         sender_name=config.get("sender_name") or "",
-                        sender_email=config.get("sender_email") or "",
+                        sender_email=sender_from,
                         reply_to=config.get("reply_to") or "",
                         in_reply_to=in_reply_to,
                         references=references,
+                        message_id=rfc_id,
+                        list_unsubscribe=list_unsubscribe,
                     )
                 except mailer.MailError as exc:
-                    campaigns.mark_failed(message["id"], str(exc))
+                    error = str(exc)
+                    if policy.looks_like_auth_failure(error):
+                        outbox.mark_failed(entry["id"], error)
+                        campaigns.mark_failed(message["id"], error)
+                        state_dict["failed"] += 1
+                        state_dict["stopped_at"] = "auth_failure"
+                        state_dict["log"].append(f"{contact['name']}: {error}")
+                        policy.pause_for_auth_failure(campaign_id, error)
+                        break
+                    if _ambiguous_send(error):
+                        # The server may have accepted the message before the
+                        # connection dropped. Never resend automatically.
+                        outbox.mark_needs_review(entry["id"], error)
+                        campaigns.mark_failed(message["id"], error)
+                        campaigns.set_message_review(
+                            message["id"], True,
+                            "Delivery could not be determined. Check the Sent folder before resending.",
+                        )
+                        state_dict["needs_review"] += 1
+                        state_dict["log"].append(
+                            f"{contact['name']}: delivery unknown — marked needs review, not resent"
+                        )
+                        campaigns.add_campaign_event(
+                            campaign_id, "send_unknown",
+                            f"Delivery to {contact['email']} could not be determined: {error}",
+                            contact_id=contact["id"],
+                        )
+                        continue
+                    outbox.mark_failed(entry["id"], error)
+                    campaigns.mark_failed(message["id"], error)
                     state_dict["failed"] += 1
-                    state_dict["log"].append(f"{contact['name']}: {exc}")
+                    state_dict["log"].append(f"{contact['name']}: {error}")
                     campaigns.add_campaign_event(
                         campaign_id, "send_failed",
-                        f"Could not reach {contact['email']}: {exc}",
+                        f"Could not reach {contact['email']}: {error}",
                         contact_id=contact["id"],
                     )
-                    if _looks_permanent(str(exc)):
+                    if _looks_permanent(error):
                         campaigns.update_contact(contact["id"], status="bounced",
                                                  bounced_at=time.time())
                         campaigns.cancel_pending_drafts(
                             campaign_id, contact["id"], "hard bounce"
                         )
                         state_dict["log"].append(f"{contact['name']}: marked bounced")
+                        policy.evaluate_health(campaign_id)
                     continue
 
+                outbox.mark_sent(entry["id"])
                 campaigns.mark_sent(message["id"], rfc_id)
                 _record_send(campaign_id, contact, message)
                 state_dict["sent"] += 1
@@ -333,7 +392,9 @@ async def _send_loop(
             campaigns.add_campaign_event(
                 campaign_id, "sent",
                 f"Send pass finished: {state_dict['sent']} sent, "
-                f"{state_dict['failed']} failed, {state_dict['skipped']} skipped",
+                f"{state_dict['failed']} failed, {state_dict['skipped']} skipped"
+                + (f", {state_dict['needs_review']} need review" if state_dict.get("needs_review") else "")
+                + (f", {state_dict['dry_run']} dry-run" if state_dict.get("dry_run") else ""),
                 data={"sent": state_dict["sent"], "failed": state_dict["failed"]},
             )
 
@@ -365,6 +426,16 @@ def _threading(campaign_id: str, contact_id: str, message: dict[str, Any]) -> tu
     if not ids:
         return "", ""
     return ids[0], " ".join(ids)
+
+
+def _ambiguous_send(error: str) -> bool:
+    """Errors after which the server may already have accepted the message."""
+    lowered = (error or "").lower()
+    return any(marker in lowered for marker in (
+        "timed out", "timeout", "connection reset", "connection aborted",
+        "server disconnected", "broken pipe", "remote end closed",
+        "temporarily unavailable", "try again", "unexpected eof", "ssl",
+    ))
 
 
 def _looks_permanent(error: str) -> bool:

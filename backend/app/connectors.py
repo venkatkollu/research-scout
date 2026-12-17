@@ -694,7 +694,8 @@ def _decode_b64url(data: str) -> bytes:
 async def gmail_send(*, to_email: str, to_name: str = "", subject: str, body: str,
                      sender_name: str = "", sender_email: str = "",
                      reply_to: str = "", in_reply_to: str = "",
-                     references: str = "") -> str:
+                     references: str = "", message_id: str = "",
+                     list_unsubscribe: str = "") -> str:
     token = await _access_token("gmail")
     account = _tokens("gmail").get("email") or sender_email or ""
     # Gmail only accepts the connected account (or a configured alias) as From.
@@ -705,6 +706,7 @@ async def gmail_send(*, to_email: str, to_name: str = "", subject: str, body: st
         subject=subject, body=body,
         reply_to=reply_to,
         in_reply_to=in_reply_to, references=references,
+        message_id=message_id, list_unsubscribe=list_unsubscribe,
     )
     raw = _b64url(message.as_bytes())
     await _send_json(
@@ -806,7 +808,8 @@ async def gmail_poll(max_new: int = 200) -> list[dict[str, Any]]:
 async def outlook_send(*, to_email: str, to_name: str = "", subject: str, body: str,
                        sender_name: str = "", sender_email: str = "",
                        reply_to: str = "", in_reply_to: str = "",
-                       references: str = "") -> str:
+                       references: str = "", message_id: str = "",
+                       list_unsubscribe: str = "") -> str:
     token = await _access_token("outlook")
     account = _tokens("outlook").get("email") or ""
     message: dict[str, Any] = {
@@ -818,10 +821,58 @@ async def outlook_send(*, to_email: str, to_name: str = "", subject: str, body: 
     }
     if reply_to:
         message["replyTo"] = [{"emailAddress": {"address": reply_to}}]
+    headers = []
+    if message_id:
+        headers.append({"name": "Message-ID", "value": message_id})
+    if list_unsubscribe:
+        headers.append({"name": "List-Unsubscribe", "value": list_unsubscribe})
+    if headers:
+        message["internetMessageHeaders"] = headers
     await _send_json(
         "POST", "https://graph.microsoft.com/v1.0/me/sendMail", token, {"message": message},
     )
-    return mailer.new_message_id(sender_email or account or "research-scout@localhost")
+    return message_id or mailer.new_message_id(sender_email or account or "research-scout@localhost")
+
+
+async def gmail_sent_contains(message_id: str) -> bool:
+    token = await _access_token("gmail")
+    query = f"in:sent rfc822msgid:{message_id.strip('<>')}"
+    listing = await _get_json(
+        "https://gmail.googleapis.com/gmail/v1/users/me/messages",
+        token, params={"q": query, "maxResults": "5"},
+    )
+    return bool(listing.get("messages"))
+
+
+async def outlook_sent_contains(message_id: str) -> bool:
+    token = await _access_token("outlook")
+    encoded = message_id.replace("'", "''")
+    payload = await _get_json(
+        "https://graph.microsoft.com/v1.0/me/mailFolders/sentitems/messages",
+        token,
+        params={"$filter": f"internetMessageId eq '{encoded}'", "$select": "id", "$top": "1"},
+    )
+    return bool(payload.get("value"))
+
+
+async def check_sent_message(message_id: str) -> bool:
+    """Sent-folder lookup used by outbox recovery after a crash."""
+    if not message_id:
+        return False
+    transport = mail_send_ready()
+    via = transport.get("via")
+    if via == "gmail":
+        try:
+            return await gmail_sent_contains(message_id)
+        except Exception:  # noqa: BLE001 — unknown delivery is handled by the caller
+            raise
+    if via == "outlook":
+        return await outlook_sent_contains(message_id)
+    if via == "smtp":
+        import asyncio
+
+        return await asyncio.to_thread(mailer.imap_sent_contains, message_id)
+    return False
 
 
 async def outlook_poll(max_new: int = 200) -> list[dict[str, Any]]:

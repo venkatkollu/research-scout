@@ -35,6 +35,7 @@ from .export import (
 from .store import add_event, get_artifact, save_artifact, update_job
 from .tools import arxiv, crossref, doaj, europepmc, hal, openalex, pubmed, semantic_scholar
 from .tools.base import FetchResult
+from .autonomy import checkpoint as checkpoints
 
 HARVESTERS: dict[str, Callable[..., Awaitable[FetchResult]]] = {
     "openalex": openalex.harvest,
@@ -294,109 +295,183 @@ async def run_job(job_id: str, payload: dict[str, Any]) -> None:
     try:
         _progress(job_id, "planning", f"Planned {len(plan.keywords)} keywords across {len(plan.sources)} sources", 4,
                   topic=plan.topic, keywords=plan.keywords)
+        _cp_save(job_id, "plan", {"topic": plan.topic, "sources": plan.sources})
 
-        _progress(job_id, "harvesting", "Querying scholarly sources in parallel", 8)
-        results = await _harvest_all(plan)
-        all_works = [work for result in results for work in result.works]
-        ok_sources = [r.source for r in results if not r.error]
-        _progress(
-            job_id, "harvesting",
-            f"Collected {len(all_works)} records from {len(ok_sources)} of {len(results)} sources",
-            30, sources=[r.as_coverage() for r in results],
-        )
-
-        if not all_works:
-            errors = "; ".join(f"{r.source}: {r.error}" for r in results if r.error) or "no results"
-            raise RuntimeError(f"No works returned. {errors}")
+        source_coverage: list[dict[str, Any]] = []
+        harvest_cp = checkpoints.load(job_id, "harvest")
+        if harvest_cp:
+            add_event(job_id, "harvesting", "Resuming from saved harvest checkpoint")
+            all_works = harvest_cp.get("works") or []
+            source_coverage = harvest_cp.get("sources") or []
+            results = [
+                FetchResult(
+                    source=item.get("source", ""), works=[], error=item.get("error"),
+                    requests=item.get("requests", 0), cached=item.get("cached", 0),
+                    ms=item.get("ms", 0),
+                )
+                for item in source_coverage
+            ]
+            ok_sources = [r.source for r in results if not r.error]
+            if not all_works:
+                raise RuntimeError("Saved harvest checkpoint contains no works")
+        else:
+            _progress(job_id, "harvesting", "Querying scholarly sources in parallel", 8)
+            results = await _harvest_all(plan)
+            all_works = [work for result in results for work in result.works]
+            ok_sources = [r.source for r in results if not r.error]
+            source_coverage = [r.as_coverage() for r in results]
+            _progress(
+                job_id, "harvesting",
+                f"Collected {len(all_works)} records from {len(ok_sources)} of {len(results)} sources",
+                30, sources=source_coverage,
+            )
+            if not all_works:
+                errors = "; ".join(f"{r.source}: {r.error}" for r in results if r.error) or "no results"
+                raise RuntimeError(f"No works returned. {errors}")
+            _cp_save(job_id, "harvest", {"works": all_works, "sources": source_coverage})
 
         emails_found = _attach_emails(all_works)
 
-        _progress(job_id, "deduping", f"Comparing {len(all_works)} records for duplicates", 40)
-        works, dedupe_stats = dedupe(all_works)
-        _progress(
-            job_id, "deduping",
-            f"{len(works)} unique works ({dedupe_stats['duplicates_removed']} duplicates merged)",
-            55, dedupe=dedupe_stats,
-        )
+        merge_cp = checkpoints.load(job_id, "merge")
+        if merge_cp:
+            add_event(job_id, "deduping", "Resuming from saved merge checkpoint")
+            works = merge_cp["works"]
+            dedupe_stats = merge_cp["dedupe_stats"]
+        else:
+            _progress(job_id, "deduping", f"Comparing {len(all_works)} records for duplicates", 40)
+            works, dedupe_stats = dedupe(all_works)
+            _progress(
+                job_id, "deduping",
+                f"{len(works)} unique works ({dedupe_stats['duplicates_removed']} duplicates merged)",
+                55, dedupe=dedupe_stats,
+            )
+            _cp_save(job_id, "merge", {"works": works, "dedupe_stats": dedupe_stats})
 
-        _progress(job_id, "enriching", "Attaching OpenAlex author IDs and institutions", 62)
-        enriched = await _enrich_with_openalex(works)
-        emails_found += _attach_emails(works)  # enrichment brings the richer affiliation strings
-        _progress(job_id, "enriching", "Looking up ORCID profiles and PMC full text for public emails", 67)
-        try:
-            email_stats = await enrich_emails(
-                works, budget_seconds=EMAIL_BUDGET_BY_DEPTH.get(plan.depth, settings.email_pass_budget_seconds)
-            )
-            # ``memory`` and ``pmcid`` are bookkeeping, not addresses found now.
-            emails_found += sum(
-                count for name, count in email_stats.items()
-                if name not in ("memory", "pmcid")
-            )
-            if any(email_stats.values()):
-                detail = "Free email sources: " + ", ".join(
-                    f"{name} {count}" for name, count in email_stats.items() if count
+        enrich_cp = checkpoints.load(job_id, "enrich")
+        if enrich_cp:
+            add_event(job_id, "enriching", "Resuming from saved enrichment checkpoint")
+            works = enrich_cp["works"]
+            enriched = enrich_cp.get("enriched", 0)
+            emails_found += enrich_cp.get("emails_found", 0)
+            email_stats = enrich_cp.get("email_stats") or {}
+        else:
+            _progress(job_id, "enriching", "Attaching OpenAlex author IDs and institutions", 62)
+            enriched = await _enrich_with_openalex(works)
+            emails_found += _attach_emails(works)  # enrichment brings the richer affiliation strings
+            _progress(job_id, "enriching", "Looking up ORCID profiles and PMC full text for public emails", 67)
+            try:
+                email_stats = await enrich_emails(
+                    works, budget_seconds=EMAIL_BUDGET_BY_DEPTH.get(plan.depth, settings.email_pass_budget_seconds)
                 )
-            else:
-                detail = "No additional public emails found"
-            add_event(job_id, "enriching", detail, email_stats)
-        except Exception as exc:  # noqa: BLE001 — enrichment must not fail the job
-            add_event(job_id, "enriching", f"email enrichment skipped: {exc}")
-        _progress(job_id, "enriching", f"Enriched {enriched} works with OpenAlex identities", 72)
+                # ``memory`` and ``pmcid`` are bookkeeping, not addresses found now.
+                emails_found += sum(
+                    count for name, count in email_stats.items()
+                    if name not in ("memory", "pmcid")
+                )
+                if any(email_stats.values()):
+                    detail = "Free email sources: " + ", ".join(
+                        f"{name} {count}" for name, count in email_stats.items() if count
+                    )
+                else:
+                    detail = "No additional public emails found"
+                add_event(job_id, "enriching", detail, email_stats)
+            except Exception as exc:  # noqa: BLE001 — enrichment must not fail the job
+                add_event(job_id, "enriching", f"email enrichment skipped: {exc}")
+            _progress(job_id, "enriching", f"Enriched {enriched} works with OpenAlex identities", 72)
+            _cp_save(job_id, "enrich", {
+                "works": works, "enriched": enriched,
+                "emails_found": emails_found, "email_stats": email_stats or {},
+            })
 
         # Applied after enrichment, which is what fills the author institution records the
         # country filter reads, and after dedupe, so the counts are per real work.
-        works, filter_stats = filter_works(
-            works, countries=plan.countries, work_types=plan.work_types
-        )
-        if plan.countries or plan.work_types:
-            scope = [
-                label for label, active in (
-                    ("countries " + "/".join(plan.countries), bool(plan.countries)),
-                    ("types " + "/".join(plan.work_types), bool(plan.work_types)),
-                ) if active
-            ]
-            _progress(
-                job_id, "filtering",
-                f"Kept {len(works)} of {filter_stats['works_in']} works ({'; '.join(scope)})",
-                73, **filter_stats,
+        filter_cp = checkpoints.load(job_id, "filter")
+        if filter_cp:
+            add_event(job_id, "filtering", "Resuming from saved filter checkpoint")
+            works = filter_cp["works"]
+            filter_stats = filter_cp["filter_stats"]
+        else:
+            works, filter_stats = filter_works(
+                works, countries=plan.countries, work_types=plan.work_types
             )
-        if not works:
-            raise RuntimeError(
-                "No works matched your country and publication-type filters. "
-                "Try a wider year range, more sources, a deeper run, or fewer filters."
-            )
+            if plan.countries or plan.work_types:
+                scope = [
+                    label for label, active in (
+                        ("countries " + "/".join(plan.countries), bool(plan.countries)),
+                        ("types " + "/".join(plan.work_types), bool(plan.work_types)),
+                    ) if active
+                ]
+                _progress(
+                    job_id, "filtering",
+                    f"Kept {len(works)} of {filter_stats['works_in']} works ({'; '.join(scope)})",
+                    73, **filter_stats,
+                )
+            if not works:
+                raise RuntimeError(
+                    "No works matched your country and publication-type filters. "
+                    "Try a wider year range, more sources, a deeper run, or fewer filters."
+                )
+            _cp_save(job_id, "filter", {"works": works, "filter_stats": filter_stats})
 
-        clustering, venue_stats, url_stats = await _resolve_venues(job_id, works, plan)
-        venue_rows = [record.as_row() for record in clustering.venues]
-        venue_by_work = {
-            work["id"]: _venue_summary(clustering.venue_for(signal_from_work(work)))
-            for work in works
-        }
+        venues_cp = checkpoints.load(job_id, "venues")
+        if venues_cp:
+            add_event(job_id, "venues:resolve", "Resuming from saved venues checkpoint")
+            venue_stats = venues_cp.get("venue_stats") or {}
+            url_stats = venues_cp.get("url_stats") or {
+                "resolved": 0, "verified": 0, "blocked": 0, "unreachable": 0,
+                "failed": 0, "skipped": 0,
+            }
+            venue_rows = venues_cp.get("venue_rows") or []
+            venue_by_work = venues_cp.get("venue_by_work") or {}
+            clustering = type("VenueCheckpoint", (), {"venues": [], "venue_for": lambda self, *_: None})()
+            venues_diamond = sum(1 for row in venue_rows if row.get("is_diamond") is True)
+        else:
+            clustering, venue_stats, url_stats = await _resolve_venues(job_id, works, plan)
+            venue_rows = [record.as_row() for record in clustering.venues]
+            venue_by_work = {
+                work["id"]: _venue_summary(clustering.venue_for(signal_from_work(work)))
+                for work in works
+            }
+            venues_diamond = sum(1 for record in clustering.venues if record.is_diamond is True)
+            _cp_save(job_id, "venues", {
+                "venue_rows": venue_rows, "venue_by_work": venue_by_work,
+                "venue_stats": venue_stats, "url_stats": url_stats,
+            })
         def venue_lookup(work: dict[str, Any]) -> dict[str, Any] | None:
             return venue_by_work.get(work["id"])
 
-        _progress(job_id, "resolving_authors", "Clustering authors and resolving countries", 84)
-        authors = build_author_rows(
-            works, min_papers=plan.min_papers, venue_for_work=venue_lookup
-        )
-        papers = build_paper_rows(works, venue_for_work=venue_lookup)
-
-        # A selected country must scope the people, not just the works: one work can
-        # carry authors from many countries, and those co-authors are not leads here.
-        authors, papers, scope_stats = scope_rows_to_countries(authors, papers, plan.countries)
-        filter_stats.update(scope_stats)
-        if plan.countries:
-            add_event(
-                job_id, "filtering",
-                f"Kept {scope_stats['authors_out']} of {scope_stats['authors_in']} researchers "
-                f"with an institution in {'/'.join(plan.countries)}",
-                scope_stats,
+        people_cp = checkpoints.load(job_id, "people")
+        if people_cp:
+            add_event(job_id, "resolving_authors", "Resuming from saved people checkpoint")
+            authors = people_cp["authors"]
+            papers = people_cp["papers"]
+            filter_stats = people_cp["filter_stats"]
+        else:
+            _progress(job_id, "resolving_authors", "Clustering authors and resolving countries", 84)
+            authors = build_author_rows(
+                works, min_papers=plan.min_papers, venue_for_work=venue_lookup
             )
-        if plan.email_only:
-            authors = [author for author in authors if author["email_public"]]
-            papers = [paper for paper in papers if paper["author_email"]]
-            filter_stats["email_only"] = True
-            add_event(job_id, "filtering", f"Kept {len(authors)} researchers with a published email")
+            papers = build_paper_rows(works, venue_for_work=venue_lookup)
+
+            # A selected country must scope the people, not just the works: one work can
+            # carry authors from many countries, and those co-authors are not leads here.
+            authors, papers, scope_stats = scope_rows_to_countries(authors, papers, plan.countries)
+            filter_stats.update(scope_stats)
+            if plan.countries:
+                add_event(
+                    job_id, "filtering",
+                    f"Kept {scope_stats['authors_out']} of {scope_stats['authors_in']} researchers "
+                    f"with an institution in {'/'.join(plan.countries)}",
+                    scope_stats,
+                )
+            if plan.email_only:
+                authors = [author for author in authors if author["email_public"]]
+                papers = [paper for paper in papers if paper["author_email"]]
+                filter_stats["email_only"] = True
+                add_event(job_id, "filtering", f"Kept {len(authors)} researchers with a published email")
+            _cp_save(job_id, "people", {
+                "authors": authors, "papers": papers, "filter_stats": filter_stats,
+            })
         if not authors:
             reason = (
                 "No researchers with a published email matched this run. Turn off "
@@ -414,6 +489,7 @@ async def run_job(job_id: str, payload: dict[str, Any]) -> None:
         )
 
         _progress(job_id, "exporting", "Building CSV exports", 92)
+        _cp_save(job_id, "export", {"authors": len(authors), "papers": len(papers)})
         author_csv = to_csv(authors, RESEARCHER_COLUMNS)
         paper_csv = to_csv(papers, PAPER_COLUMNS)
         venue_csv = to_csv(venue_rows, VENUE_COLUMNS)
@@ -451,19 +527,21 @@ async def run_job(job_id: str, payload: dict[str, Any]) -> None:
 
         resolved_works = sum(1 for work in works if venue_by_work.get(work["id"]))
         paper_venue_pct = round(100 * resolved_works / len(works), 1) if works else 0.0
-        venues_with_url = sum(1 for record in clustering.venues if record.homepage_url)
-        venues_diamond = sum(1 for record in clustering.venues if record.is_diamond is True)
-        venues_diamond_known = sum(1 for record in clustering.venues if record.is_diamond is not None)
+        venue_total = len(venue_rows)
+        venues_with_url = sum(1 for row in venue_rows if row.get("homepage_url"))
+        venues_diamond = sum(1 for row in venue_rows if row.get("is_diamond") is True)
+        venues_diamond_known = sum(1 for row in venue_rows if row.get("is_diamond") is not None)
+        venues_ambiguous = sum(1 for row in venue_rows if row.get("ambiguous"))
         venue_coverage = {
-            "total": len(clustering.venues),
-            "ambiguous": sum(1 for record in clustering.venues if record.ambiguous),
+            "total": venue_total,
+            "ambiguous": venues_ambiguous,
             "papers_resolved": resolved_works,
             "pct_papers": paper_venue_pct,
             "with_url": venues_with_url,
-            "pct_with_url": round(100 * venues_with_url / len(clustering.venues), 1) if clustering.venues else 0.0,
+            "pct_with_url": round(100 * venues_with_url / venue_total, 1) if venue_total else 0.0,
             "diamond": venues_diamond,
             "diamond_known": venues_diamond_known,
-            "pct_diamond_known": round(100 * venues_diamond_known / len(clustering.venues), 1) if clustering.venues else 0.0,
+            "pct_diamond_known": round(100 * venues_diamond_known / venue_total, 1) if venue_total else 0.0,
             "openalex_enriched": venue_stats.get("openalex", 0),
             "doaj_enriched": venue_stats.get("doaj", 0),
             "url_verified": url_stats.get("verified", 0),
@@ -475,7 +553,7 @@ async def run_job(job_id: str, payload: dict[str, Any]) -> None:
 
         coverage = {
             "schema_version": SCHEMA_VERSION,
-            "sources": [r.as_coverage() for r in results],
+            "sources": source_coverage or [r.as_coverage() for r in results],
             "dedupe": dedupe_stats,
             "authors": {
                 "total": len(authors),
@@ -503,7 +581,7 @@ async def run_job(job_id: str, payload: dict[str, Any]) -> None:
             "works": len(works),
             "authors": len(authors),
             "papers": len(papers),
-            "venues": len(clustering.venues),
+            "venues": venue_total,
             "diamond_venues": venues_diamond,
             "venues_with_url": venues_with_url,
             "papers_with_venue_pct": paper_venue_pct,
@@ -518,8 +596,8 @@ async def run_job(job_id: str, payload: dict[str, Any]) -> None:
                    finished_at=time.time(), error=None)
         add_event(
             job_id, "done",
-            f"Done — {len(authors)} researchers, {len(papers)} papers, "
-            f"{len(clustering.venues)} venues ({paper_venue_pct}% of papers with a venue)",
+                            f"Done — {len(authors)} researchers, {len(papers)} papers, "
+            f"{venue_total} venues ({paper_venue_pct}% of papers with a venue)",
             {"stats": stats},
         )
     except Exception as exc:  # noqa: BLE001 — a failed job must always resolve to a state
@@ -529,6 +607,14 @@ async def run_job(job_id: str, payload: dict[str, Any]) -> None:
         add_event(job_id, "failed", message)
     finally:
         activity.unbind()
+
+
+def _cp_save(job_id: str, stage: str, data: Any) -> None:
+    """Best-effort checkpoint: an unserialisable payload must never fail the run."""
+    try:
+        checkpoints.save(job_id, stage, data)
+    except Exception as exc:  # noqa: BLE001 — checkpointing degrades, the run continues
+        add_event(job_id, "checkpoint", f"checkpoint {stage} skipped: {type(exc).__name__}")
 
 
 def regenerate_csv(job_id: str, view: str) -> bytes | None:

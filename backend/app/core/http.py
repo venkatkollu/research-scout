@@ -94,9 +94,60 @@ async def close_client() -> None:
 
 
 class FetchError(RuntimeError):
-    def __init__(self, url: str, status: int | None, detail: str) -> None:
+    def __init__(self, url: str, status: int | None, detail: str,
+                 retry_after: float | None = None) -> None:
         self.url, self.status, self.detail = url, status, detail
+        self.retry_after = retry_after
         super().__init__(f"{status or 'ERR'} {url}: {detail}")
+
+
+def _breaker_allow(host: str) -> bool:
+    try:
+        from ..autonomy import breaker
+
+        return breaker.allow(host)
+    except Exception:  # noqa: BLE001 — breaker storage must never break a fetch
+        return True
+
+
+def _breaker_record(host: str, ok: bool, error: str = "") -> None:
+    try:
+        from ..autonomy import breaker
+
+        if ok:
+            breaker.record_success(host)
+        else:
+            breaker.record_failure(host, error)
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def parse_retry_after_value(header: str | None) -> float | None:
+    if not header:
+        return None
+    try:
+        from ..autonomy.queue import parse_retry_after
+
+        return parse_retry_after(header)
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _retry_delay(header: str | None, attempt: int) -> float:
+    try:
+        from ..autonomy.queue import parse_retry_after
+
+        parsed = parse_retry_after(header)
+    except Exception:  # noqa: BLE001
+        parsed = None
+    if parsed is not None:
+        return min(parsed, 60.0)
+    if header:
+        try:
+            return min(float(header), 60.0)
+        except ValueError:
+            pass
+    return 1.5 * (attempt + 1)
 
 
 # httpx treats an explicit timeout=None as "no timeout", which is not what a caller
@@ -161,6 +212,8 @@ async def fetch(
             return (hit if as_text else orjson.loads(hit)), True
 
     host = httpx.URL(url).host or ""
+    if not _breaker_allow(host):
+        raise FetchError(url, None, f"circuit open for {host}")
     limit = bucket_for(host)
     last_error = "unknown error"
 
@@ -171,6 +224,7 @@ async def fetch(
         except httpx.HTTPError as exc:  # timeouts, connection resets, DNS
             last_error = f"{type(exc).__name__}: {exc}"
             if attempt == retries:
+                _breaker_record(host, False, last_error)
                 raise FetchError(url, None, last_error) from exc
             await asyncio.sleep(1.5 * (attempt + 1) + random.random())
             continue
@@ -179,19 +233,24 @@ async def fetch(
             body = response.text
             if ttl > 0:
                 cache_put(key, body)
+            _breaker_record(host, True)
             return (body if as_text else orjson.loads(body)), False
 
         if response.status_code in (429, 500, 502, 503, 504):
             retry_after = response.headers.get("retry-after")
-            delay = float(retry_after) if (retry_after or "").isdigit() else 1.5 * (attempt + 1)
+            delay = _retry_delay(retry_after, attempt)
             last_error = f"HTTP {response.status_code}"
             if attempt < retries:
                 await asyncio.sleep(min(delay, 12.0) + random.random())
                 continue
 
         snippet = response.text[:200].replace("\n", " ")
-        raise FetchError(url, response.status_code, snippet or last_error)
+        if response.status_code >= 500:
+            _breaker_record(host, False, last_error)
+        raise FetchError(url, response.status_code, snippet or last_error,
+                         retry_after=parse_retry_after_value(response.headers.get("retry-after")))
 
+    _breaker_record(host, False, last_error)
     raise FetchError(url, None, last_error)
 
 
@@ -204,6 +263,8 @@ async def fetch_bytes(
     when we only read its first pages, and a skipped file costs nothing.
     """
     host = httpx.URL(url).host or ""
+    if not _breaker_allow(host):
+        raise FetchError(url, None, f"circuit open for {host}")
     limit = bucket_for(host)
     last_error = "unknown error"
 
@@ -214,26 +275,32 @@ async def fetch_bytes(
         except httpx.HTTPError as exc:
             last_error = f"{type(exc).__name__}: {exc}"
             if attempt == retries:
+                _breaker_record(host, False, last_error)
                 raise FetchError(url, None, last_error) from exc
             await asyncio.sleep(1.5 * (attempt + 1) + random.random())
             continue
 
         if response.status_code == 200:
+            _breaker_record(host, True)
             if max_bytes is not None and len(response.content) > max_bytes:
                 return b""  # too large to read cheaply; not evidence of anything
             return response.content
 
         if response.status_code in (429, 500, 502, 503, 504):
             retry_after = response.headers.get("retry-after")
-            delay = float(retry_after) if (retry_after or "").isdigit() else 1.5 * (attempt + 1)
+            delay = _retry_delay(retry_after, attempt)
             last_error = f"HTTP {response.status_code}"
             if attempt < retries:
                 await asyncio.sleep(min(delay, 12.0) + random.random())
                 continue
 
         snippet = response.text[:200].replace("\n", " ")
-        raise FetchError(url, response.status_code, snippet or last_error)
+        if response.status_code >= 500:
+            _breaker_record(host, False, last_error)
+        raise FetchError(url, response.status_code, snippet or last_error,
+                         retry_after=parse_retry_after_value(response.headers.get("retry-after")))
 
+    _breaker_record(host, False, last_error)
     raise FetchError(url, None, last_error)
 
 
@@ -262,6 +329,8 @@ async def post_json(
     """POST a JSON body and parse the reply. Never cached: a chat completion is a
     one-shot, billed event, and its answer must not be replayed from disk."""
     host = httpx.URL(url).host or ""
+    if not _breaker_allow(host):
+        raise FetchError(url, None, f"circuit open for {host}")
     limit = bucket_for(host)
     last_error = "unknown error"
 
@@ -272,6 +341,7 @@ async def post_json(
         except httpx.HTTPError as exc:
             last_error = f"{type(exc).__name__}: {exc}"
             if attempt == retries:
+                _breaker_record(host, False, last_error)
                 raise FetchError(url, None, last_error) from exc
             await asyncio.sleep(1.0 * (attempt + 1))
             continue
@@ -283,15 +353,20 @@ async def post_json(
                 raise FetchError(url, 200, "expected a JSON reply") from exc
             if not isinstance(data, dict):
                 raise FetchError(url, 200, "expected a JSON reply")
+            _breaker_record(host, True)
             return data
 
         if response.status_code in (429, 500, 502, 503, 504) and attempt < retries:
             retry_after = response.headers.get("retry-after")
-            delay = float(retry_after) if (retry_after or "").isdigit() else 1.5 * (attempt + 1)
+            delay = _retry_delay(retry_after, attempt)
             await asyncio.sleep(min(delay, 10.0))
             continue
 
         snippet = response.text[:300].replace("\n", " ")
-        raise FetchError(url, response.status_code, snippet or last_error)
+        if response.status_code >= 500:
+            _breaker_record(host, False, last_error)
+        raise FetchError(url, response.status_code, snippet or last_error,
+                         retry_after=parse_retry_after_value(response.headers.get("retry-after")))
 
+    _breaker_record(host, False, last_error)
     raise FetchError(url, None, last_error)

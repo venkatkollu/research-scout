@@ -214,8 +214,11 @@ def _build_message(
     reply_to: str,
     in_reply_to: str = "",
     references: str = "",
+    message_id: str = "",
+    list_unsubscribe: str = "",
 ) -> tuple[EmailMessage, str]:
-    message_id = make_msgid(domain=(sender_email.split("@")[-1] if "@" in sender_email else None))
+    if not message_id:
+        message_id = make_msgid(domain=(sender_email.split("@")[-1] if "@" in sender_email else None))
     message = EmailMessage()
     message["From"] = formataddr((sender_name, sender_email)) if sender_name else sender_email
     message["To"] = formataddr((to_name, to_email)) if to_name else to_email
@@ -227,6 +230,8 @@ def _build_message(
         message["In-Reply-To"] = in_reply_to
     if references:
         message["References"] = references
+    if list_unsubscribe:
+        message["List-Unsubscribe"] = list_unsubscribe
     # A campaign mail must never be classified as bulk by the receiving filter.
     message["Auto-Submitted"] = "no"
     message.set_content(body)
@@ -261,6 +266,8 @@ async def send_mail(
     reply_to: str = "",
     in_reply_to: str = "",
     references: str = "",
+    message_id: str = "",
+    list_unsubscribe: str = "",
     cfg: dict[str, Any] | None = None,
 ) -> str:
     """Send one message. Returns the Message-ID header we stamped on it.
@@ -280,6 +287,7 @@ async def send_mail(
         subject=subject, body=body,
         reply_to=reply_to or config.get("reply_to") or "",
         in_reply_to=in_reply_to, references=references,
+        message_id=message_id, list_unsubscribe=list_unsubscribe,
     )
     await asyncio.to_thread(_smtp_send, config, message)
     return message_id
@@ -519,6 +527,34 @@ async def test_imap() -> dict[str, Any]:
         "status": info.get("status", ""),
         "ms": int((asyncio.get_running_loop().time() - started) * 1000),
     }
+
+
+def imap_sent_contains(rfc_message_id: str) -> bool:
+    """Check the Sent folder for a Message-ID without changing flags."""
+    cfg = imap_config()
+    if not cfg or not rfc_message_id:
+        return False
+    client = _imap_connect(cfg)
+    try:
+        chosen = False
+        for folder in ("Sent", "Sent Items", "Sent Messages", "INBOX.Sent"):
+            status, _ = client.select(folder, readonly=True)
+            if status == "OK":
+                chosen = True
+                break
+        if not chosen:
+            return False
+        status, data = client.search(None, "HEADER", "Message-ID", rfc_message_id)
+        if status != "OK":
+            return False
+        return bool((data[0] or b"").strip())
+    except Exception:  # noqa: BLE001 — recovery treats an error as unknown delivery
+        return False
+    finally:
+        try:
+            client.logout()
+        except Exception:  # noqa: BLE001
+            pass
 
 
 def new_message_id(sender_email: str) -> str:

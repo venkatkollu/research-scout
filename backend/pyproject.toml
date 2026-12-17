@@ -1,0 +1,21 @@
+[project]
+name = "research-scout"
+version = "0.1.0"
+description = "Topic-in, researchers-out scholarly discovery tool on free APIs"
+requires-python = ">=3.12"
+dependencies = [
+  "fastapi>=0.115",
+  "uvicorn[standard]>=0.32",
+  "httpx>=0.28",
+  "orjson>=3.10",
+  "pycountry>=24.6",
+  "pydantic-settings>=2.6",
+  "pypdf>=7.2.0",
+  "cryptography>=43",
+]
+
+[dependency-groups]
+dev = ["pytest>=8.3", "pytest-asyncio>=0.24"]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"

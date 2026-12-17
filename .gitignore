@@ -1,0 +1,30 @@
+# local data and exports
+data/
+!data/.gitkeep
+
+# python
+backend/.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+
+# node
+frontend/node_modules/
+frontend/dist/
+
+# desktop app (Tauri + PyInstaller)
+desktop/node_modules/
+desktop/src-tauri/target/
+desktop/src-tauri/binaries/
+desktop/src-tauri/gen/schemas/
+backend/dist/
+backend/build/
+*.spec.bak
+
+# built installables (scripts live in release/, outputs do not)
+release/linux/
+release/windows/
+
+# secrets
+.env
+.env.local

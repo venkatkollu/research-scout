@@ -1,0 +1,13 @@
+{
+  "name": "research-scout-desktop",
+  "private": true,
+  "version": "0.1.0",
+  "scripts": {
+    "build": "bash build.sh",
+    "dev": "tauri dev",
+    "tauri": "tauri"
+  },
+  "devDependencies": {
+    "@tauri-apps/cli": "^2.5.0"
+  }
+}

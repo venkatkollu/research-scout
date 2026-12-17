@@ -408,3 +408,50 @@ export const markMessageReview = (campaignId: string, messageId: string, needs_r
     `/api/campaigns/${campaignId}/messages/${messageId}/review`,
     { needs_review, note },
   )
+
+// ---------------------------------------------------------------- autonomy
+export type AutonomyPolicy = {
+  kill_switch: boolean
+  dry_run: boolean
+  daily_cap: number
+  per_domain_cap: number
+  warmup_enabled: boolean
+  cooldown_days: number
+  bounce_rate_threshold: number
+  paused_campaigns: { campaign_id: string; name: string; reason: string }[]
+}
+
+export type AuditEntry = {
+  seq: number
+  ts: number
+  actor: string
+  action: string
+  entity: string
+  entity_id: string
+  decision: string
+  reason: string
+  inputs: unknown
+}
+
+export function fetchAutonomySettings() {
+  return get<AutonomyPolicy>('/api/autonomy/settings')
+}
+export function saveAutonomySettings(payload: Partial<AutonomyPolicy>) {
+  return send<AutonomyPolicy>('PUT', '/api/autonomy/settings', payload)
+}
+export function setKillSwitch(on: boolean) {
+  return send<{ kill_switch: boolean }>('POST', '/api/autonomy/kill-switch', { on })
+}
+export function fetchAutonomyHealth() {
+  return get<Record<string, unknown>>('/api/autonomy/health')
+}
+export function fetchAudit(limit = 60) {
+  return get<{ entries: AuditEntry[] }>(`/api/autonomy/audit?limit=${limit}`)
+}
+export function recoverOutbox() {
+  return send<{ checked: number; found: number; needs_review: number }>(
+    'POST',
+    '/api/outbox/recover',
+    {},
+  )
+}

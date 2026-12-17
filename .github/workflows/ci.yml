@@ -1,0 +1,47 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install backend dependencies
+        shell: bash
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install "fastapi>=0.115" "uvicorn[standard]>=0.32" "httpx>=0.28" \
+            "orjson>=3.10" "pycountry>=24.6" "pydantic-settings>=2.6" "pypdf>=7.2.0" \
+            "cryptography>=43" "dnspython>=2.7" "pytest>=8.3" "pytest-asyncio>=0.24"
+      - name: Run tests
+        shell: bash
+        working-directory: backend
+        env:
+          PYTHONPATH: "."
+        run: python -m pytest tests -q
+
+  docker:
+    needs: test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+      - name: Build frontend
+        working-directory: frontend
+        run: |
+          npm ci
+          npm run build
+      - name: Build Docker image
+        run: docker build -f deploy/Dockerfile -t research-scout:ci .

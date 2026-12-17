@@ -28,6 +28,13 @@ from . import campaigns_runner
 from . import connectors
 from . import oauth
 from .config import DATA_DIR, DIST_DIR, EXPORT_DIR, FROZEN, PROJECT_ROOT, settings
+from .autonomy import api as autonomy_api
+from .autonomy import goals as autonomy_goals
+from .autonomy import health as autonomy_health
+from .autonomy import outbox as autonomy_outbox
+from .autonomy import queue as autonomy_queue
+from .autonomy import repo as autonomy_repo
+from .autonomy import scheduler as autonomy_scheduler
 from .core.countries import country_options
 from .core.http import close_client, fetch, post_json
 from .core import mailer
@@ -58,11 +65,58 @@ from .store import (
 TASKS: set[asyncio.Task] = set()
 
 
+async def _autonomy_search_handler(payload: dict[str, Any]) -> dict[str, Any]:
+    await run_job(payload["job_id"], payload["params"])
+    return {"job_id": payload["job_id"]}
+
+
+async def _autonomy_queue_loop(stop: asyncio.Event) -> None:
+    await autonomy_queue.worker_loop(
+        {"search.run": _autonomy_search_handler}, worker="api", stop=stop,
+    )
+
+
+async def _autonomy_scheduler_loop(stop: asyncio.Event) -> None:
+    await autonomy_scheduler.scheduler_loop(stop)
+
+
+async def _autonomy_goal_loop(stop: asyncio.Event) -> None:
+    while not stop.is_set():
+        try:
+            for goal in autonomy_goals.list_goals(200):
+                if goal["state"] == "active":
+                    await autonomy_goals.advance_goal(goal["id"])
+        except Exception as exc:  # noqa: BLE001 — one bad goal must not stop the loop
+            autonomy_health.log_event("error", "goal.loop", error=f"{type(exc).__name__}: {exc}")
+        try:
+            await asyncio.wait_for(stop.wait(), timeout=20.0)
+        except asyncio.TimeoutError:
+            pass
+
+
 @asynccontextmanager
 async def lifespan(_: FastAPI) -> AsyncIterator[None]:
     db()
+    autonomy_repo.connection()  # apply autonomy migrations (backs up first)
+    autonomy_scheduler.register_defaults()
+    try:
+        summary = await autonomy_outbox.recover(connectors.check_sent_message)
+        if summary.get("checked"):
+            autonomy_health.log_event("info", "outbox.recover", **summary)
+    except Exception as exc:  # noqa: BLE001 — recovery must never block startup
+        autonomy_health.log_event("error", "outbox.recover", error=f"{type(exc).__name__}: {exc}")
+    stop = asyncio.Event()
     workers = campaigns_runner.start_workers()
+    for coro in (
+        _autonomy_queue_loop(stop),
+        _autonomy_scheduler_loop(stop),
+        _autonomy_goal_loop(stop),
+    ):
+        task = asyncio.create_task(coro)
+        TASKS.add(task)
+        task.add_done_callback(TASKS.discard)
     yield
+    stop.set()
     for task in list(TASKS):
         task.cancel()
     await campaigns_runner.stop_workers()
@@ -1736,6 +1790,9 @@ async def message_review(
         data={"needs_review": payload.needs_review, "note": payload.note},
     )
     return updated or message
+
+
+app.include_router(autonomy_api.router)
 
 
 if DIST_DIR.exists():

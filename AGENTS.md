@@ -174,6 +174,7 @@ flowchart LR
 | `backend/app/core/affiliations.py` | 60 | Institution/department splitting from raw strings |
 | `backend/app/core/countries.py` | 117 | Country name/code resolution + confidence |
 | `backend/app/core/names.py` | 91 | `clean_name`, `clean_text`, `name_slug`, `norm_doi`, `title_key` |
+| `backend/app/autonomy/` | — | Autonomy package: `repo.py`, `queue.py`, `checkpoint.py`, `breaker.py`, `outbox.py`, `policy.py`, `scoring.py`, `email_checks.py`, `verify.py`, `classify.py`, `unsubscribe.py`, `scheduler.py`, `goals.py`, `health.py`, `api.py`, `cli.py` (see work log 2026-12-17 and `docs/AUTONOMY.md`) |
 | `backend/tests/test_core.py` | — | 18 tests: planning, names, dedupe, countries, export, emails |
 | `backend/tests/test_positions.py` | 138 | 6 tests: first/last/corresponding counts, `_paper_positions`, CSV/lead contract, old rows |
 | `backend/tests/test_email_sources.py` | — | 14 tests: ORCID lookup, PMC JATS mapping, arXiv PDF attribution, provenance, dedupe |
@@ -349,6 +350,52 @@ Outreach (all under `/api`): `GET|PUT /api/settings` · `POST /api/settings/smtp
   the job.
 
 ## Work log (newest first)
+
+- **2026-12-17 — autonomy engine: durable queue, checkpoints, outbox, safety, goals, ops.**
+  `docs/PLAN.md` and `docs/AUTONOMY.md` describe the design and the deferred items.
+  New `backend/app/autonomy/` package: `repo.py` (SQLite default; optional Postgres via
+  `RESEARCH_SCOUT_DATABASE_URL` + psycopg; versioned migrations with a pre-migration
+  copy in `data/backups/`), `queue.py` (`autonomy_jobs`: leases, exponential backoff +
+  jitter, Retry-After, dead-letter, idempotency), `checkpoint.py` (pipeline stages saved
+  and resumed: plan, harvest, merge, enrich, filter, venues, people, export),
+  `breaker.py` (per-host, wired into `core/http.py`), `outbox.py` (message + Message-ID
+  persisted before send; recovery checks Sent via `connectors.check_sent_message`,
+  else `needs_review` and never resent), `policy.py` (kill switch, dry-run default on,
+  daily/domain caps, warm-up, auto-pause on bounce rate >3% after 50 sends or 3
+  consecutive hard bounces, one active campaign per person, 90-day cooldown, country
+  policy with Germany/unknown = manual review, audit log), `scoring.py` (0..1 relevance
+  with topic/recency/authorship/email components, threshold 0.80), `email_checks.py`
+  (syntax, MX via dnspython, source age; no SMTP probing), `verify.py` (opt-out line
+  required, banned accepted/reviewed claims, quoted/year/citation claims must match
+  evidence), `classify.py` (nine reply classes, low confidence escalates, never
+  auto-answers, LLM hook optional), `unsubscribe.py` (signed one-click token; HTTPS on
+  web, mailto on desktop), `scheduler.py` (reply poll 15m, follow-ups daily, backup
+  daily, saved searches weekly), `goals.py` (deterministic search→score→enrich→draft→
+  verify→approve→send→triage state machine, levels L0–L3), `health.py` (health snapshot,
+  JSON logs, API budgets, SPF/DKIM/DMARC setup check, retention), `api.py` (all
+  `/api/autonomy/*`, `/api/goals*`, `/api/scheduler*`, `/api/outbox*`,
+  `/api/unsubscribe`, `/api/setup/status`, `/api/maintenance/retention` routes) and
+  `cli.py` (`serve|worker|scheduler|tick|health|goals|advance`).
+  `campaigns_runner` now gates every send through `policy.policy_check` and the outbox,
+  adds `List-Unsubscribe` (and `List-Unsubscribe-Post` for HTTPS) via `mailer`, sends
+  with a precomputed deterministic Message-ID, auto-pauses on auth failure, marks
+  ambiguous network failures `needs_review`, and classifies replies into
+  `contacts.reply_class`/`reply_confidence`. Additive columns on `contacts`:
+  `reply_class`, `reply_confidence`, `relevance_score`, `relevance_components`,
+  `email_checks`, `verified`. `main.py` lifespan applies migrations, recovers the
+  outbox, registers scheduler defaults and starts queue/scheduler/goal loops.
+  Frontend: Settings → **Autonomy** tab (`AutonomyPanel.tsx`) for kill switch, dry-run,
+  caps, cooldown, bounce threshold, health, outbox recovery and the audit log.
+  Platform/ops scaffolding: `deploy/Dockerfile`, `deploy/docker-compose.yml` (API,
+  worker, scheduler, Postgres, nginx HTTPS), `.github/workflows/ci.yml` (Linux + Windows
+  tests, Docker build). Tests: `test_autonomy_core.py` (9), `test_autonomy_safety.py`
+  (9), `test_autonomy_quality.py` (9), `test_autonomy_flow.py` (8),
+  `test_autonomy_e2e.py` (6, fake SMTP + mocked mailbox, network loss, auth failure,
+  429 Retry-After, malformed PDF), `test_autonomy_api.py` (4), and
+  `test_pipeline_checkpoint.py` (resume without re-harvest); 252 tests pass and
+  `npm run build` passes. Not built/tested: Windows tray/Service/Credential Manager,
+  Linux systemd/Secret Service, full multi-user tenancy, signed auto-update, real
+  Postgres/Docker run, live OAuth/SMTP; desktop installers were not rebuilt.
 
 - **2026-12-17 — client-outreach tools: opt-out detection, do-not-contact list, contact import, reply composer.**
   (1) **Unsubscribe detection + global suppression**: new SQLite `suppressions` table

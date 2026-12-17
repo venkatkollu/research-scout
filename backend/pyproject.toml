@@ -12,6 +12,7 @@ dependencies = [
   "pydantic-settings>=2.6",
   "pypdf>=7.2.0",
   "cryptography>=43",
+  "dnspython>=2.7",
 ]
 
 [dependency-groups]

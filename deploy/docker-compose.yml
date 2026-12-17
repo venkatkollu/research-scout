@@ -1,0 +1,86 @@
+# Web deployment: API, worker, scheduler, Postgres and an HTTPS reverse proxy.
+# Build the frontend first: (cd frontend && npm run build)
+# Provide TLS certificates in deploy/certs/fullchain.pem and deploy/certs/privkey.pem.
+# Set a strong POSTGRES_PASSWORD and UNSUBSCRIBE_BASE_URL in the environment.
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_DB: research_scout
+      POSTGRES_USER: scout
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD}
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U scout -d research_scout"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    restart: unless-stopped
+
+  api:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+    environment:
+      RESEARCH_SCOUT_DATABASE_URL: postgresql://scout:${POSTGRES_PASSWORD}@postgres:5432/research_scout
+      UNSUBSCRIBE_BASE_URL: ${UNSUBSCRIBE_BASE_URL:-https://localhost}
+      RESEARCH_SCOUT_HOME: /data
+      OPENALEX_KEY: ${OPENALEX_KEY:-}
+    volumes:
+      - scoutdata:/data
+    depends_on:
+      postgres:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/api/health')"]
+      interval: 20s
+      timeout: 5s
+      retries: 5
+    restart: unless-stopped
+
+  worker:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+    command: ["python", "-m", "app.autonomy.cli", "worker"]
+    environment:
+      RESEARCH_SCOUT_DATABASE_URL: postgresql://scout:${POSTGRES_PASSWORD}@postgres:5432/research_scout
+      RESEARCH_SCOUT_HOME: /data
+    volumes:
+      - scoutdata:/data
+    depends_on:
+      postgres:
+        condition: service_healthy
+    restart: unless-stopped
+
+  scheduler:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+    command: ["python", "-m", "app.autonomy.cli", "scheduler"]
+    environment:
+      RESEARCH_SCOUT_DATABASE_URL: postgresql://scout:${POSTGRES_PASSWORD}@postgres:5432/research_scout
+      RESEARCH_SCOUT_HOME: /data
+    volumes:
+      - scoutdata:/data
+    depends_on:
+      postgres:
+        condition: service_healthy
+    restart: unless-stopped
+
+  proxy:
+    image: nginx:1.27-alpine
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./nginx.conf:/etc/nginx/conf.d/default.conf:ro
+      - ./certs:/etc/nginx/certs:ro
+    depends_on:
+      - api
+    restart: unless-stopped
+
+volumes:
+  pgdata:
+  scoutdata:

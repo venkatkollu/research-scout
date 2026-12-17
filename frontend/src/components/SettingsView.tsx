@@ -22,6 +22,7 @@ import { Button } from './ui'
 import { BackupPanel } from './BackupPanel'
 import { ConnectorsPanel } from './ConnectorsPanel'
 import { SuppressionsPanel } from './SuppressionsPanel'
+import { AutonomyPanel } from './AutonomyPanel'
 import type { MailStatus } from '../types'
 
 type Form = {
@@ -127,7 +128,7 @@ export function SettingsView() {
   const [busy, setBusy] = useState<string | null>(null)
   const [error, setError] = useState<string | null>(null)
   const [flash, setFlash] = useState<string | null>(null)
-  const [tab, setTab] = useState<'writer' | 'connectors' | 'suppressions' | 'backup'>('writer')
+  const [tab, setTab] = useState<'writer' | 'connectors' | 'suppressions' | 'autonomy' | 'backup'>('writer')
 
   const applyWriters = (data: WritersResponse) => {
     setWriters(data.writers)
@@ -275,8 +276,9 @@ export function SettingsView() {
           ['writer', 'AI writer'],
           ['connectors', 'Connectors'],
           ['suppressions', 'Do not contact'],
+          ['autonomy', 'Autonomy'],
           ['backup', 'Backup'],
-        ] as ['writer' | 'connectors' | 'suppressions' | 'backup', string][]).map(([key, label]) => (
+        ] as ['writer' | 'connectors' | 'suppressions' | 'autonomy' | 'backup', string][]).map(([key, label]) => (
           <button
             key={key}
             type="button"
@@ -298,6 +300,8 @@ export function SettingsView() {
         <ConnectorsPanel />
       ) : tab === 'suppressions' ? (
         <SuppressionsPanel />
+      ) : tab === 'autonomy' ? (
+        <AutonomyPanel />
       ) : tab === 'backup' ? (
         <BackupPanel />
       ) : (

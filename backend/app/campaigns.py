@@ -437,6 +437,8 @@ def get_contact(campaign_id: str, contact_id: str) -> dict[str, Any] | None:
 def _contact_row(row: Any) -> dict[str, Any]:
     item = dict(row)
     item["payload"] = _loads(item.get("payload"), {})
+    item["relevance_components"] = _loads(item.get("relevance_components"), {})
+    item["email_checks"] = _loads(item.get("email_checks"), {})
     return item
 
 
@@ -473,7 +475,7 @@ def list_contacts(
         ).fetchone()["n"]
         column = sort if sort in (
             "created_at", "name", "citation_count", "paper_count", "last_sent_at",
-            "reply_at", "followups_sent", "status",
+            "reply_at", "followups_sent", "status", "relevance_score",
         ) else "created_at"
         direction = "DESC" if descending else "ASC"
         rows = db().execute(
@@ -496,6 +498,8 @@ def update_contact(contact_id: str, **fields: Any) -> None:
     allowed = {
         "status", "followups_sent", "last_sent_at", "reply_at", "reply_snippet",
         "reply_from", "bounced_at", "handed_off_at", "handed_off_to",
+        "reply_class", "reply_confidence", "relevance_score", "relevance_components",
+        "email_checks", "verified",
     }
     unknown = set(fields) - allowed
     if unknown:
@@ -505,11 +509,16 @@ def update_contact(contact_id: str, **fields: Any) -> None:
     if not fields:
         return
     fields["updated_at"] = time.time()
+    values = [
+        json.dumps(value) if key in ("relevance_components", "email_checks")
+        and isinstance(value, (dict, list)) else value
+        for key, value in fields.items()
+    ]
     sets = ", ".join(f"{key}=?" for key in fields)
     with db_lock:
         db().execute(
             f"UPDATE contacts SET {sets} WHERE id=?",
-            (*fields.values(), contact_id),
+            (*values, contact_id),
         )
 
 

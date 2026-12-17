@@ -172,6 +172,16 @@ async def send(
     call: dict[str, Any] = {"params": params}
     if timeout is not _UNSET:
         call["timeout"] = timeout
+    host = httpx.URL(url).host or ""
+    try:
+        from ..autonomy import health as api_health
+
+        if not api_health.budget_allow(host):
+            raise FetchError(url, None, f"daily API budget reached for {host}")
+    except FetchError:
+        raise
+    except Exception:  # noqa: BLE001 — budget storage must never break a request
+        api_health = None  # type: ignore[assignment]
     try:
         response = await client().request(method, url, **call, **kwargs)
     except httpx.HTTPError as exc:
@@ -181,6 +191,11 @@ async def send(
             error=type(exc).__name__,
         )
         raise
+    try:
+        if api_health is not None:
+            api_health.budget_use(host)
+    except Exception:  # noqa: BLE001
+        pass
     activity.record(
         url, params=params, method=method, status=response.status_code,
         ms=int((time.monotonic() - started) * 1000),

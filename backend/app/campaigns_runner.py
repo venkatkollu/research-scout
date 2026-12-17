@@ -23,7 +23,7 @@ from typing import Any, Iterable
 
 from . import campaigns, connectors
 from .agents import campaign_copy
-from .autonomy import outbox, policy, unsubscribe
+from .autonomy import classify as reply_classify, outbox, policy, unsubscribe
 from .core import mailer
 from .core.local import get_prefs
 
@@ -112,6 +112,7 @@ def draft_targets(
     pool = [
         contact for contact in pool
         if contact["status"] not in ("replied", "bounced", "opted_out", "do_not_contact")
+        and not campaigns.is_suppressed(contact.get("email") or "")
     ]
     # Cited first: the people worth the extra care go out at the top of the queue.
     pool.sort(key=lambda contact: contact.get("citation_count") or 0, reverse=True)
@@ -520,8 +521,22 @@ def _apply_incoming(incoming: list[dict[str, Any]]) -> dict[str, Any]:
             summary["unmatched"] += 1
             continue
 
+        cls = reply_classify.classify_reply(
+            message.get("body") or "", subject=message.get("subject") or ""
+        )
+        policy.audit(
+            action="reply.classify", entity="contact", entity_id=contact["id"],
+            decision=cls["label"], reason=cls.get("reason") or "",
+            inputs={"confidence": cls["confidence"], "low_confidence": cls["low_confidence"],
+                    "campaign_id": campaign_id, "subject": message.get("subject")},
+        )
+
         if kind == "auto":
             summary["auto"] += 1
+            campaigns.update_contact(
+                contact["id"], reply_class="out_of_office",
+                reply_confidence=cls["confidence"],
+            )
             campaigns.add_campaign_event(
                 campaign_id, "auto_reply",
                 f"Automated reply from {contact['name']} <{contact['email']}> — "
@@ -534,15 +549,17 @@ def _apply_incoming(incoming: list[dict[str, Any]]) -> dict[str, Any]:
             summary["bounces"] += 1
             if contact["status"] != "bounced":
                 campaigns.update_contact(
-                    contact["id"], status="bounced", bounced_at=time.time()
+                    contact["id"], status="bounced", bounced_at=time.time(),
+                    reply_class="bounce", reply_confidence=cls["confidence"],
                 )
                 campaigns.cancel_pending_drafts(campaign_id, contact["id"], "hard bounce")
                 campaigns.add_campaign_event(
-                    campaign_id, "bounced",
-                    f"Delivery failed for {contact['name']} <{contact['email']}>",
-                    contact_id=contact["id"],
-                    data={"subject": message.get("subject"), "from": message.get("from_addr")},
-                )
+                campaign_id, "bounced",
+                f"Delivery failed for {contact['name']} <{contact['email']}>",
+                contact_id=contact["id"],
+                data={"subject": message.get("subject"), "from": message.get("from_addr")},
+            )
+            policy.evaluate_health(campaign_id)
             continue
 
         summary["replies"] += 1
@@ -562,6 +579,7 @@ def _apply_incoming(incoming: list[dict[str, Any]]) -> dict[str, Any]:
             campaigns.update_contact(
                 contact["id"], status="opted_out", reply_at=message.get("date") or time.time(),
                 reply_snippet=snippet, reply_from=message.get("from_addr") or "",
+                reply_class="unsubscribe", reply_confidence=cls["confidence"],
             )
             campaigns.cancel_pending_drafts(
                 campaign_id, contact["id"], "they asked us to stop"
@@ -583,16 +601,22 @@ def _apply_incoming(incoming: list[dict[str, Any]]) -> dict[str, Any]:
             campaigns.update_contact(
                 contact["id"], status="replied", reply_at=message.get("date") or time.time(),
                 reply_snippet=snippet, reply_from=message.get("from_addr") or "",
+                reply_class=cls["label"], reply_confidence=cls["confidence"],
             )
             campaigns.cancel_pending_drafts(
                 campaign_id, contact["id"], "they replied — no more automatic mail"
             )
             campaigns.add_campaign_event(
                 campaign_id, "replied",
-                f"{contact['name']} replied to the invitation",
+                f"{contact['name']} replied to the invitation ({cls['label']})"
+                + (" — needs a human" if cls.get("escalate_to_human") else ""),
                 contact_id=contact["id"],
-                data={"subject": message.get("subject"), "snippet": snippet[:400]},
+                data={"subject": message.get("subject"), "snippet": snippet[:400],
+                      "reply_class": cls["label"], "confidence": cls["confidence"],
+                      "low_confidence": cls["low_confidence"]},
             )
+            if cls["label"] in ("interested", "question") and cls.get("escalate_to_human"):
+                summary["escalated"] = summary.get("escalated", 0) + 1
             campaign = campaigns.get_campaign(campaign_id)
             if campaign and campaign["config"].get("auto_handoff"):
                 target = (campaign["config"].get("handoff_email")

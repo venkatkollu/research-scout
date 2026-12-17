@@ -367,8 +367,12 @@ def policy_check(
     campaign_id = campaign["id"]
     email = str(contact.get("email") or "").strip().lower()
 
-    def deny(reason: str, decision: str = "deny", extra: dict[str, Any] | None = None) -> dict[str, Any]:
-        result = {"allow": decision == "allow", "decision": decision, "reason": reason}
+    def deny(
+        reason: str, decision: str = "deny", extra: dict[str, Any] | None = None,
+        **kw: Any,
+    ) -> dict[str, Any]:
+        details = {**kw, **(extra or {})}
+        result = {"allow": decision == "allow", "decision": decision, "reason": reason, **kw}
         if extra:
             result.update(extra)
         if audit_it:
@@ -377,7 +381,7 @@ def policy_check(
                 decision=decision, reason=reason,
                 inputs={
                     "campaign_id": campaign_id, "email": email,
-                    "message_id": message.get("id"), "auto": auto, **(extra or {}),
+                    "message_id": message.get("id"), "auto": auto, **details,
                 },
                 actor=actor,
             )
@@ -428,7 +432,7 @@ def policy_check(
 
     kind, reason = _other_campaign_conflict(contact, campaign_id)
     if kind:
-        return deny(kind, detail=reason)
+        return deny(kind, extra={"detail": reason})
 
     cap = effective_daily_cap(campaign, now=now)
     sent_today = sum(

@@ -100,6 +100,12 @@ CREATE TABLE IF NOT EXISTS contacts (
     bounced_at     REAL,
     handed_off_at  REAL,
     handed_off_to  TEXT,
+    reply_class    TEXT,
+    reply_confidence REAL,
+    relevance_score REAL NOT NULL DEFAULT 0,
+    relevance_components TEXT,
+    email_checks   TEXT,
+    verified       INTEGER NOT NULL DEFAULT 0,
     created_at     REAL NOT NULL,
     updated_at     REAL NOT NULL
 );
@@ -201,6 +207,18 @@ def _migrate(conn: sqlite3.Connection) -> None:
             conn.execute("ALTER TABLE messages ADD COLUMN needs_review INTEGER NOT NULL DEFAULT 0")
         if "review_note" not in message_columns:
             conn.execute("ALTER TABLE messages ADD COLUMN review_note TEXT")
+    contact_columns = {row["name"] for row in conn.execute("PRAGMA table_info(contacts)")}
+    if contact_columns:
+        for name, ddl in (
+            ("reply_class", "TEXT"),
+            ("reply_confidence", "REAL"),
+            ("relevance_score", "REAL NOT NULL DEFAULT 0"),
+            ("relevance_components", "TEXT"),
+            ("email_checks", "TEXT"),
+            ("verified", "INTEGER NOT NULL DEFAULT 0"),
+        ):
+            if name not in contact_columns:
+                conn.execute(f"ALTER TABLE contacts ADD COLUMN {name} {ddl}")
 
 
 def new_id() -> str:

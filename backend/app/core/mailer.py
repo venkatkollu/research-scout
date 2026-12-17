@@ -16,7 +16,7 @@ import re
 import smtplib
 import ssl
 import uuid
-from email import policy
+from email import policy as email_policy
 from email.message import EmailMessage, Message
 from email.utils import formataddr, make_msgid, parseaddr, parsedate_to_datetime
 from typing import Any
@@ -219,7 +219,9 @@ def _build_message(
 ) -> tuple[EmailMessage, str]:
     if not message_id:
         message_id = make_msgid(domain=(sender_email.split("@")[-1] if "@" in sender_email else None))
-    message = EmailMessage()
+    # A wide line length keeps long one-click headers (List-Unsubscribe) literal
+    # instead of RFC 2047 encoded-words, which mail clients do not parse as URLs.
+    message = EmailMessage(policy=email_policy.SMTP.clone(max_line_length=998))
     message["From"] = formataddr((sender_name, sender_email)) if sender_name else sender_email
     message["To"] = formataddr((to_name, to_email)) if to_name else to_email
     message["Subject"] = subject
@@ -232,6 +234,8 @@ def _build_message(
         message["References"] = references
     if list_unsubscribe:
         message["List-Unsubscribe"] = list_unsubscribe
+        if list_unsubscribe.startswith("<http"):
+            message["List-Unsubscribe-Post"] = "List-Unsubscribe=One-Click"
     # A campaign mail must never be classified as bulk by the receiving filter.
     message["Auto-Submitted"] = "no"
     message.set_content(body)
@@ -383,7 +387,7 @@ def _header(message: Message, name: str) -> str:
 
 
 def _parse_incoming(raw: bytes, uid: int) -> dict[str, Any]:
-    message = policy.default.parsebytes(raw)
+    message = email_policy.default.parsebytes(raw)
     from_name, from_addr = parseaddr(_header(message, "From") or "")
     date_header = _header(message, "Date")
     when: float | None = None

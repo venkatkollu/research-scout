@@ -37,7 +37,7 @@ from .autonomy import repo as autonomy_repo
 from .autonomy import scheduler as autonomy_scheduler
 from .core.countries import country_options
 from .core.http import close_client, fetch, post_json
-from .core import mailer
+from .core import mailer, local as local_store
 from .core.local import (
     PRESETS,
     active_writer,
@@ -824,6 +824,123 @@ async def dashboard() -> dict[str, Any]:
 # ---------------------------------------------------------------- campaigns
 
 
+class TemplatesRequest(BaseModel):
+    subject_template: str = Field(max_length=300)
+    body_template: str = Field(max_length=20000)
+    followup_subject: str = Field(max_length=300)
+    followup_body: str = Field(max_length=20000)
+
+
+class TemplateImproveRequest(TemplatesRequest):
+    instruction: str = Field(default="", max_length=2000)
+
+
+def _saved_templates() -> dict[str, str]:
+    from .campaigns import DEFAULT_CONFIG
+    with local_store.local_lock:
+        data = local_store.read_local()
+    saved = data.get("email_templates") if isinstance(data.get("email_templates"), dict) else {}
+    keys = ("subject_template", "body_template", "followup_subject", "followup_body")
+    return {key: str(saved.get(key) or DEFAULT_CONFIG[key]) for key in keys}
+
+
+@app.get("/api/templates")
+async def get_email_templates() -> dict[str, str]:
+    return _saved_templates()
+
+
+@app.put("/api/templates")
+async def put_email_templates(payload: TemplatesRequest) -> dict[str, str]:
+    values = payload.model_dump()
+    with local_store.local_lock:
+        data = local_store.read_local()
+        data["email_templates"] = values
+        local_store.write_local(data)
+    return values
+
+
+#: Placeholders `campaign_copy.values_for` actually fills. Anything else the model
+#: invents would reach a real inbox as literal text, so it is both prompted and reported.
+_TEMPLATE_PLACEHOLDERS = (
+    "first_name name institution department country topic journal top_paper last_paper "
+    "paper_count citation_count primary_venue position orcid email invite scope url "
+    "sender_name sender_title sender_email signature subject"
+)
+
+_IMPROVE_SYSTEM = (
+    "You rewrite scholarly outreach email templates for a journal editorial office. "
+    "Return ONLY a JSON object with exactly these keys: subject_template, body_template, "
+    "followup_subject, followup_body — no prose, no code fences. "
+    f"You may use only these placeholders, which are filled in per researcher: {{{_TEMPLATE_PLACEHOLDERS}}}. "
+    "Never invent a placeholder: a tag outside that list reaches a real inbox as literal text. "
+    "Keep every placeholder the user already used unless their instruction says to remove it. "
+    "Do not invent facts, and never claim acceptance, review status, journal indexing, impact "
+    "factor, fees or open access. The invitation must be optional and say that submissions go "
+    "through the journal's normal editorial process. Keep an opt-out line mentioning "
+    "\"unsubscribe\" at the end of both bodies. Keep the subject under 120 characters."
+)
+
+
+def _json_object(text: str) -> dict[str, Any]:
+    """Parse a JSON object out of a completion, tolerating code fences and prose."""
+    stripped = text.strip()
+    if stripped.startswith("```"):
+        stripped = re.sub(r"^```[A-Za-z]*\s*|\s*```$", "", stripped).strip()
+    try:
+        parsed = json.loads(stripped)
+    except json.JSONDecodeError:
+        start, end = stripped.find("{"), stripped.rfind("}")
+        if start < 0 or end <= start:
+            raise
+        parsed = json.loads(stripped[start:end + 1])
+    return parsed if isinstance(parsed, dict) else {}
+
+
+def _unknown_placeholders(values: dict[str, str]) -> str:
+    known = set(_TEMPLATE_PLACEHOLDERS.split())
+    unknown = sorted({
+        tag
+        for key, value in values.items()
+        for tag in re.findall(r"\{(\w+)\}", str(value))
+        if tag not in known
+    })
+    if not unknown:
+        return ""
+    return ("The AI used placeholders nothing will fill in: "
+            + ", ".join(f"{{{tag}}}" for tag in unknown) + ".")
+
+
+@app.post("/api/templates/improve")
+async def improve_email_templates(payload: TemplateImproveRequest) -> dict[str, str]:
+    writer = active_writer()
+    if not writer:
+        raise HTTPException(status_code=409, detail="Configure an AI writer in Settings first.")
+    instruction = payload.instruction.strip() or "Make the templates clearer, warmer, concise, and professional."
+    messages = [
+        {"role": "system", "content": _IMPROVE_SYSTEM},
+        {"role": "user", "content": json.dumps({"instruction": instruction, "templates": payload.model_dump(exclude={"instruction"})})},
+    ]
+    headers = {"Content-Type": "application/json"}
+    if writer["api_key"]:
+        headers["Authorization"] = f"Bearer {writer['api_key']}"
+    try:
+        completion = await post_json(
+            f"{writer['base_url']}/chat/completions",
+            body={"model": writer["model"], "messages": messages, "temperature": 0.35},
+            headers=headers, timeout=45.0, retries=1,
+        )
+        content = str((completion.get("choices") or [{}])[0].get("message", {}).get("content") or "")
+        result = _json_object(content)
+    except Exception as exc:  # noqa: BLE001
+        raise HTTPException(status_code=502, detail=f"AI template improvement failed: {exc}") from exc
+    keys = ("subject_template", "body_template", "followup_subject", "followup_body")
+    if any(not str(result.get(key) or "").strip() for key in keys):
+        raise HTTPException(status_code=502, detail="The AI did not return all four templates.")
+    values = {key: str(result[key]) for key in keys}
+    values["warnings"] = _unknown_placeholders(values)
+    return values
+
+
 class CampaignCreateRequest(BaseModel):
     job_id: str
     name: str = Field(min_length=1, max_length=120)
@@ -918,8 +1035,9 @@ async def create_campaign(payload: CampaignCreateRequest) -> dict[str, Any]:
                    "Widen the country or citation filter, or run a deeper search.",
         )
 
+    config = {**_saved_templates(), **(payload.config or {})}
     campaign = campaigns_store.create_campaign(
-        payload.job_id, payload.name, payload.config, status="draft"
+        payload.job_id, payload.name, config, status="draft"
     )
     added = campaigns_store.add_contacts(campaign["id"], rows)
     campaigns_store.add_campaign_event(
@@ -1618,6 +1736,18 @@ async def connector_save(
 async def connector_disconnect(connector_id: str, request: Request) -> dict[str, Any]:
     try:
         connectors.disconnect(connector_id)
+    except connectors.ConnectorError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return {
+        "connectors": connectors.connector_rows(_base_url(request)),
+        "transport": connectors.transport_state(),
+    }
+
+
+@app.post("/api/connectors/{connector_id}/reset")
+async def connector_reset(connector_id: str, request: Request) -> dict[str, Any]:
+    try:
+        connectors.reset_oauth_config(connector_id)
     except connectors.ConnectorError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     return {

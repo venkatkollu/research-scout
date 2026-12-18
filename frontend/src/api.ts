@@ -10,6 +10,7 @@ import type {
   CountryOption,
   Coverage,
   DashboardStats,
+  EmailTemplates,
   Job,
   JobRequest,
   MailStatus,
@@ -183,6 +184,12 @@ export const deleteWriter = (id: string) => send<WritersResponse>('DELETE', `/ap
 export const testWriter = () =>
   send<{ ok: boolean; label: string; model: string; ms: number }>('POST', '/api/writers/test')
 
+export const fetchTemplates = () => get<EmailTemplates>('/api/templates')
+export const saveTemplates = (payload: EmailTemplates) =>
+  send<EmailTemplates>('PUT', '/api/templates', payload)
+export const improveTemplates = (payload: EmailTemplates & { instruction: string }) =>
+  send<EmailTemplates & { warnings?: string }>('POST', '/api/templates/improve', payload)
+
 export const fetchDashboard = () => get<DashboardStats>('/api/dashboard')
 
 export const fetchCampaigns = () => get<{ campaigns: Campaign[] }>('/api/campaigns')
@@ -353,6 +360,8 @@ export const saveConnector = (id: string, config: Record<string, unknown>) =>
   send<ConnectorsResponse>('PUT', `/api/connectors/${id}`, { config })
 export const disconnectConnector = (id: string) =>
   send<ConnectorsResponse>('DELETE', `/api/connectors/${id}`)
+export const resetConnector = (id: string) =>
+  send<ConnectorsResponse>('POST', `/api/connectors/${id}/reset`)
 /** Revoke and delete tokens from the popup OAuth flow (Gmail, Drive, Notion). */
 export const disconnectOAuth = (provider: string) =>
   send<ConnectorsResponse & { ok: boolean; provider: string; revoked: boolean }>(
@@ -416,9 +425,107 @@ export type AutonomyPolicy = {
   daily_cap: number
   per_domain_cap: number
   warmup_enabled: boolean
+  warmup_schedule?: number[]
   cooldown_days: number
   bounce_rate_threshold: number
+  min_sends_for_bounce_rate?: number
+  consecutive_bounce_limit?: number
+  manual_review_countries?: string[]
+  blocked_countries?: string[]
   paused_campaigns: { campaign_id: string; name: string; reason: string }[]
+}
+
+export type GoalConfig = {
+  topic: string
+  journal_name: string
+  countries: string[]
+  target_invitations: number
+  daily_cap: number
+  stop_date: string
+  relevance_threshold: number
+  contact_limit: number
+  search: Record<string, unknown>
+  sender: Record<string, unknown>
+  draft_batch: number
+}
+
+export type Goal = {
+  id: string
+  tenant_id: string
+  name: string
+  config: GoalConfig
+  stage: string
+  state: string
+  autonomy_level: string
+  job_id: string | null
+  campaign_id: string | null
+  last_error: string | null
+  created_at: number
+  updated_at: number
+  finished_at: number | null
+}
+
+export type GoalEvent = {
+  seq: number
+  goal_id: string
+  ts: number
+  stage: string
+  message: string
+  data?: unknown
+}
+
+export type ScheduledJob = {
+  id: string
+  kind: string
+  schedule_seconds: number
+  next_run_at: number
+  last_run_at: number | null
+  last_result: unknown
+  payload: Record<string, unknown>
+  enabled: number | boolean
+  created_at: number
+}
+
+export type SetupStatus = {
+  sender_email: string
+  sender_identity_set: boolean
+  journal_set: boolean
+  smtp_configured: boolean
+  imap_configured: boolean
+  writer_configured: boolean
+  openalex_key: boolean
+  email_auth: {
+    domain: string
+    spf: string | null
+    dmarc: string | null
+    dkim: { selector: string; found: boolean }
+    spf_ok?: boolean
+    dmarc_ok?: boolean
+    dkim_ok?: boolean
+    note?: string
+  } | null
+  dry_run: boolean
+  kill_switch: boolean
+  note: string
+}
+
+export type ApiBudget = {
+  source: string
+  limit_per_day: number
+  used_today: number
+  remaining: number | null
+  day: string
+  blocked_until: number
+  updated_at: number
+}
+
+export type RetentionResult = {
+  dry_run: boolean
+  days: number
+  cutoff: number
+  jobs: string[]
+  exports: string[]
+  audit_rows: number
 }
 
 export type AuditEntry = {
@@ -455,3 +562,57 @@ export function recoverOutbox() {
     {},
   )
 }
+
+// goals
+export const fetchGoals = () => get<{ goals: Goal[] }>('/api/goals')
+export const fetchGoal = (id: string) =>
+  get<Goal & { events: GoalEvent[] }>(`/api/goals/${id}`)
+export const createGoal = (payload: {
+  name: string
+  topic: string
+  journal_name?: string
+  countries?: string[]
+  target_invitations?: number
+  daily_cap?: number
+  stop_date?: string
+  relevance_threshold?: number
+  autonomy_level?: string
+  contact_limit?: number
+}) => send<Goal>('POST', '/api/goals', payload)
+export const patchGoal = (id: string, payload: Record<string, unknown>) =>
+  send<Goal>('PATCH', `/api/goals/${id}`, payload)
+export const deleteGoal = (id: string) => send<{ deleted: boolean }>('DELETE', `/api/goals/${id}`)
+export const advanceGoal = (id: string, steps = 1) =>
+  send<{ goal: Goal; action: string; message: string }>(
+    'POST',
+    `/api/goals/${id}/advance?steps=${steps}`,
+    {},
+  )
+export const pauseGoal = (id: string) => send<Goal>('POST', `/api/goals/${id}/pause`, {})
+export const resumeGoal = (id: string) => send<Goal>('POST', `/api/goals/${id}/resume`, {})
+
+// scheduler
+export const fetchScheduler = () => get<{ jobs: ScheduledJob[] }>('/api/scheduler')
+export const createSavedSearch = (payload: {
+  name: string
+  topic: string
+  search?: Record<string, unknown>
+  schedule_seconds?: number
+  new_only?: boolean
+}) => send<ScheduledJob>('POST', '/api/scheduler/saved-searches', payload)
+export const patchScheduledJob = (
+  id: string,
+  payload: { enabled?: boolean; schedule_seconds?: number; payload?: Record<string, unknown> },
+) => send<ScheduledJob>('PATCH', `/api/scheduler/${id}`, payload)
+export const deleteScheduledJob = (id: string) =>
+  send<{ deleted: boolean }>('DELETE', `/api/scheduler/${id}`)
+export const tickScheduler = () =>
+  send<{ ran: unknown[] }>('POST', '/api/scheduler/tick', {})
+
+// setup, budgets, retention
+export const fetchSetupStatus = () => get<SetupStatus>('/api/setup/status')
+export const fetchBudgets = () => get<{ budgets: ApiBudget[] }>('/api/autonomy/budgets')
+export const setBudget = (source: string, limitPerDay: number) =>
+  send<ApiBudget>('PUT', '/api/autonomy/budgets', { source, limit_per_day: limitPerDay })
+export const applyRetention = (days: number, dryRun = true) =>
+  send<RetentionResult>('POST', '/api/maintenance/retention', { days, dry_run: dryRun })

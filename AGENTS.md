@@ -141,9 +141,9 @@ flowchart LR
 | `backend/app/store.py` | ~400 | SQLite: `jobs`, `events`, `artifacts`, `author_emails` (cross-run address memory), `campaigns`, `contacts`, `messages`, `campaign_events`, `connector_tokens` (Fernet-encrypted OAuth tokens) tables; job CRUD, event log, artifact cache, disk HTTP cache, `db_lock` |
 | `backend/app/campaigns.py` | ~800 | Outreach store: contact + message state machines, `due_followups`, `update_message` (sent mail immutable), `approve_messages`, `campaign_stats`, `dashboard_stats`, event log |
 | `backend/app/campaigns_runner.py` | ~470 | Workers: draft queue (LLM/template, concurrency 6), send queue (daily cap, delay, threading headers, permanent-bounce detection), IMAP reply matching, hand-off mail, 60s ticker (auto follow-ups + 300s mailbox poll) |
-| `backend/app/core/mailer.py` | ~540 | SMTP send + `test_smtp`, read-only IMAP poll (UID cursor, reset only when the mailbox changes), credential storage in `data/local.json` (0600; blank password = unchanged), `classify()` reply/bounce/auto, `normalise_subject()` |
+| `backend/app/core/mailer.py` | ~560 | SMTP send + `test_smtp`, read-only IMAP poll (UID cursor, reset only when the mailbox changes), credential storage in `data/local.json` (0600; blank password = unchanged), `classify()` reply/bounce/auto, `cut_quoted`/`_own_text` (the quoted original, one line or many) + `detect_opt_out`, `normalise_subject()` |
 | `backend/app/core/local.py` | ~260 | `data/local.json` (0600): prefs (sender/journal/handoff), provider keys (`set_key`/`stored_keys`/`active_writer`; blank key = keep), `local_lock` shared with `mailer` |
-| `backend/app/agents/campaign_copy.py` | ~370 | Invitation + follow-up copy: `values_for`/`render` placeholders, `draft_initial`/`draft_followup` (LLM via `active_writer()`, template fallback), `handoff_note`, `strip_quotes` |
+| `backend/app/agents/campaign_copy.py` | ~370 | Invitation + follow-up copy: `values_for`/`render` placeholders, `draft_initial`/`draft_followup` (LLM via `active_writer()`, template fallback), `_system` (saved templates = the model's system prompt), `fill_placeholders`, `handoff_note`, `strip_quotes` |
 | `backend/app/export.py` | 94 | `RESEARCHER_COLUMNS` / `PAPER_COLUMNS` / `LEAD_COLUMNS` contract, CSV with UTF-8 BOM + formula-injection guard |
 | `backend/app/config.py` | ~95 | `Settings` from `.env`, `EXPORT_DIR`, cache path — plus **frozen mode** (`FROZEN`): `DATA_DIR`/`DIST_DIR`/`ENV_FILE`/`SCRIPTS_DIR` re-root to a per-user home (`RESEARCH_SCOUT_HOME` overrides) and the bundled web UI/scripts |
 | `backend/app/agents/plan.py` | 92 | `ALL_SOURCES` order, stopwords, `build_plan`, keyword extraction (no LLM) |
@@ -200,6 +200,7 @@ flowchart LR
 | `frontend/src/components/CampaignDetail.tsx` | ~990 | Campaign workspace: status selector + actions (Generate drafts / Approve all / Send / Follow-ups / Check replies / Hand off / Export), task progress banners, stats, **Contacts** (status chips, search, table, contact panel with thread + status control), **Review** (editable subject/body, save, approve, regenerate), **Activity** |
 | `frontend/src/components/SettingsView.tsx` | ~690 | Tabs: Mail/writer/identity and Connectors. Sender & journal identity, SMTP/IMAP forms + tests, AI writer key save/test/remove, readiness checklist; secrets never echoed |
 | `frontend/src/components/ConnectorsPanel.tsx` | ~380 | Connector cards (Gmail, Google Sheets, Google Calendar, Outlook, Slack, custom webhook): save OAuth client/keys, Connect (OAuth popup + manual code/redirect-URL completion), Test, Disconnect, mail transport selector |
+| `frontend/src/components/TemplatesView.tsx` | ~400 | Sidebar **Templates**: invitation/follow-up subject+body editors with caret-insert placeholder chips, sample preview, Revert/Save, and **Write it with AI** (instruction → `POST /api/templates/improve` → Use/Discard suggestion) |
 | `frontend/src/lib/format.ts` | 210 | `SOURCES` (must mirror `ALL_SOURCES`), labels, confidence tiers, email-source badges, `ordinal`/`authorSlot` |
 | `frontend/src/lib/brief.ts` | 270 | Invitation template (localStorage), `{placeholder}` rendering from evidenced fields only, `llmBrief` plain-text block, `briefJson` |
 | `frontend/src/api.ts` | ~330 | `VITE_API_BASE` (default `http://127.0.0.1:8000`) + typed helpers: jobs/results, email-finder, **campaigns/contacts/messages/activity, settings + SMTP/IMAP tests, writers**; desktop builds (`--mode desktop`, `frontend/.env.desktop`) set it empty → same-origin |
@@ -248,6 +249,8 @@ flowchart LR
 Outreach (all under `/api`): `GET|PUT /api/settings` · `POST /api/settings/smtp/test`
 (`?send_to=`) · `POST /api/settings/imap/test` · `GET /api/mail/status` ·
 `GET|PUT /api/writers` · `DELETE /api/writers/{id}` · `POST /api/writers/test` ·
+`GET|PUT /api/templates` · `POST /api/templates/improve` (LLM rewrite of the four
+template fields; returns `warnings` naming placeholders nothing fills in) ·
 `GET /api/dashboard` · `POST|GET /api/campaigns` · `GET|PATCH|DELETE /api/campaigns/{id}` ·
 `GET /api/campaigns/{id}/contacts` (`status=`, `q=`, `sort=`) ·
 `PATCH /api/campaigns/{id}/contacts/{contact_id}` (status + note) ·
@@ -351,6 +354,66 @@ Outreach (all under `/api`): `GET|PUT /api/settings` · `POST /api/settings/smtp
 
 ## Work log (newest first)
 
+- **2026-12-18 — live reply detection: two matching paths and the one-line Gmail reply.**
+  Two bugs kept a real demo campaign showing "awaiting" (and then the wrong state).
+  (1) **Matching** — `_apply_incoming` now has three paths: threading headers, the
+  sender's address, and — new — the **subject we wrote** (only when exactly one sent
+  message carries it). Gmail rewrites `Message-ID` on API sends, so a reply's
+  `In-Reply-To`/`References` name ids we never stored; and `find_contact_by_email`
+  gained `_bare_address` subaddressing (`name+tag@` ↔ `name@`, RFC 5233), accepted
+  only when **one** contact owns the mailbox — two people sharing an address is no
+  match, never a guess. (2) **Opt-out misfire** — Gmail's API returns a whole reply
+  as **one line** (`mine On <who>, <addr> wrote: > theirs`), so `_own_text`'s
+  line-based `>`/`On … wrote:` handling never fired and our own quoted "unsubscribe"
+  line counted as theirs: interested replies became `opted_out`. New
+  `mailer.cut_quoted` cuts at the quote header wherever it appears (newlines not
+  required) and is what both `_own_text` and `campaign_copy.strip_quotes` now use.
+  (3) A latent migration bug found while testing: `autonomy/repo.connection()`
+  cached readiness by `id(conn)` — `sqlite3.Connection` can't be weak-referenced and
+  a new connection can land on a freed one's address, silently skipping `migrate()`
+  (`no such table: audit_log`); it now holds the connection itself (`_ready_conn`).
+  6 new tests in `test_campaigns.py` (50) and 3 in `test_outreach_tools.py` (11);
+  267 pass with only the known `test_one_active_campaign_and_cooldown` failure left
+  open; `npm run build` passes. Verified live against the demo campaign
+  `cmp_c9028285b3`: all three real replies read as their own words
+  ("Thank you for your email", "Hyy…"), contacts flip `sent → replied` with
+  `reply_class unclear` (0.45, "needs a human" — rules only, no LLM passed to
+  `classify_reply`), the two false `opted_out` contacts + their do-not-contact
+  entries were reset, and `auto_handoff` mailed the thread to the handoff address.
+  `dry_run` stays `true`.
+
+- **2026-12-18 — saved email templates + an AI writer for them.** New sidebar destination
+  **Templates** (bottom of the left rail, `App.tsx` → `TemplatesView.tsx`): four editors
+  (invitation subject/body, follow-up subject/body) with placeholder chips that insert at the
+  caret, a live two-pane preview rendered with a sample researcher (unknown tags stay visible,
+  so a typo shows up there instead of in an inbox), Revert/Save, and a **Write it with AI**
+  panel where a free-text instruction (or a preset) is sent with the current templates to the
+  configured writer and comes back as an editable suggestion you **Use** or **Discard** —
+  nothing is saved until you press Save. Backend `main.py` gained `GET|PUT /api/templates`
+  (defaults in `data/local.json` under `email_templates`, `create_campaign` already inherits
+  them via `_saved_templates`) and `POST /api/templates/improve`, which prompts with the exact
+  placeholder allow-list from `campaign_copy.values_for`, parses fenced/prose JSON, and returns
+  a `warnings` string naming any placeholder the model invented. 3 new tests
+  (`tests/test_templates.py`) pass; `npm run build` passes; GET/PUT/improve were exercised
+  live against a running API (a real rewrite kept `{first_name}`/`{journal}` intact, warnings
+  empty). The new screen was not viewed in a browser on this host.
+  **The template is now the AI's system prompt:** `_messages()` takes the campaign
+  config, and `_system()` appends the saved `subject_template`/`body_template`
+  (or `followup_subject`/`followup_body`) to `SYSTEM_PROMPT` as the wording, order
+  and tone to follow — the researcher's facts still arrive in the user message, and
+  the honesty rules still bind. Before this, an LLM draft ignored the editor's copy
+  entirely and only the keyless/fallback path used it. `fill_placeholders()` then
+  renders any `{tag}` the model echoed back with `values_for`'s own values, so a
+  tag can never reach an inbox (a stray non-tag brace leaves the draft alone).
+  4 more tests in `test_campaigns.py` (45 total).
+  **Suite hygiene (same day):** four `test_connectors.py` cases took only `local_file` and so
+  read the real `data/research_scout.db`, which now holds a live Gmail token — they fail with
+  "Stored connector token cannot be decrypted" as soon as anyone connects a mailbox. They take
+  `fresh_db` now. One failure is left open on purpose:
+  `test_autonomy_safety::test_one_active_campaign_and_cooldown` needs the same person in two
+  campaigns, but `campaigns.add_contacts` now dedupes by email/ORCID **across** campaigns —
+  policy vs. import needs a decision, not a test edit.
+
 - **2026-12-17 — autonomy engine: durable queue, checkpoints, outbox, safety, goals, ops.**
   `docs/PLAN.md` and `docs/AUTONOMY.md` describe the design and the deferred items.
   New `backend/app/autonomy/` package: `repo.py` (SQLite default; optional Postgres via
@@ -384,8 +447,15 @@ Outreach (all under `/api`): `GET|PUT /api/settings` · `POST /api/settings/smtp
   `reply_class`, `reply_confidence`, `relevance_score`, `relevance_components`,
   `email_checks`, `verified`. `main.py` lifespan applies migrations, recovers the
   outbox, registers scheduler defaults and starts queue/scheduler/goal loops.
-  Frontend: Settings → **Autonomy** tab (`AutonomyPanel.tsx`) for kill switch, dry-run,
-  caps, cooldown, bounce threshold, health, outbox recovery and the audit log.
+  Frontend: Settings → **Autonomy** tab (`AutonomyPanel.tsx`) now has four sub-tabs:
+  **Safety** (kill switch, dry-run, caps, warm-up schedule, cooldown, bounce limits,
+  country rules, health, outbox recovery, audit log), **Goals** (`GoalsPanel.tsx`:
+  create/list goals, levels L0–L3, advance/pause/resume/delete, stage history),
+  **Schedules** (`SchedulerPanel.tsx`: recurring jobs, enable/pause, interval edit,
+  saved-search create/delete, run due now) and **Setup & data** (`SetupPanel.tsx`:
+  setup checklist, SPF/DKIM/DMARC check, API daily budgets, retention preview/delete).
+  `CampaignDetail.tsx` contact panel shows relevance score + components, verified
+  badge, email checks (syntax/MX/source age) and reply class/confidence.
   Platform/ops scaffolding: `deploy/Dockerfile`, `deploy/docker-compose.yml` (API,
   worker, scheduler, Postgres, nginx HTTPS), `.github/workflows/ci.yml` (Linux + Windows
   tests, Docker build). Tests: `test_autonomy_core.py` (9), `test_autonomy_safety.py`

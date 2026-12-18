@@ -1,6 +1,6 @@
 [project]
 name = "research-scout"
-version = "0.1.0"
+version = "0.1.1"
 description = "Topic-in, researchers-out scholarly discovery tool on free APIs"
 requires-python = ">=3.12"
 dependencies = [

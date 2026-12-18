@@ -509,6 +509,19 @@ def _apply_incoming(incoming: list[dict[str, Any]]) -> dict[str, Any]:
             contact = campaigns.find_contact_by_email(message.get("from_addr") or "")
             if contact:
                 campaign_id = contact["campaign_id"]
+            else:
+                # 3. Gmail rewrites Message-ID on API sends (the echoed headers
+                #    name ids we never stored) and the reply comes from the bare
+                #    address while the contact holds a subaddressed one. The
+                #    subject we wrote is then the only evidence — and only when
+                #    a single sent message carries it.
+                owners = {
+                    (m["campaign_id"], m["contact_id"])
+                    for m in campaigns.messages_by_subject(message.get("subject") or "")
+                }
+                if len(owners) == 1:
+                    campaign_id, contact_id = owners.pop()
+                    contact = campaigns.get_contact(campaign_id, contact_id)
 
         if not contact and kind == "bounce":
             # A bounce's From is the mailer-daemon, never the person we wrote to.

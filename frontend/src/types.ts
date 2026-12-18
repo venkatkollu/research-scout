@@ -340,6 +340,14 @@ export interface CampaignConfig {
   max_initial: number
 }
 
+/** Saved default copy for new campaigns (`GET|PUT /api/templates`). */
+export interface EmailTemplates {
+  subject_template: string
+  body_template: string
+  followup_subject: string
+  followup_body: string
+}
+
 export interface CampaignStats {
   contacts: number
   by_status: Record<ContactStatus, number>
@@ -414,6 +422,12 @@ export interface Contact {
   reply_at: number | null
   reply_snippet: string | null
   reply_from: string | null
+  reply_class?: string | null
+  reply_confidence?: number | null
+  relevance_score?: number | null
+  relevance_components?: Record<string, number>
+  email_checks?: Record<string, unknown>
+  verified?: number | boolean | null
   bounced_at: number | null
   handed_off_at: number | null
   handed_off_to: string | null

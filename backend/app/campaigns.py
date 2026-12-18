@@ -33,29 +33,25 @@ LIVE_STATUSES = ("sent",)
 
 MESSAGE_STATUSES = ("draft", "approved", "sending", "sent", "failed", "skipped")
 
-DEFAULT_SUBJECT = "Invitation to submit your {topic} research to {journal}"
+DEFAULT_SUBJECT = "A submission invitation from {journal}: {topic}"
 
 DEFAULT_BODY = """\
-Dear {name},
+Dear {first_name},
 
-I hope this message finds you well. I am {sender_name}, {sender_title} at {journal}.
+I’m {sender_name}, writing on behalf of {journal}. I’m reaching out because your \
+published work in {topic} may be relevant to the journal.
 
-We have been following your work on {topic} — including "{top_paper}" — and a new \
-article or review from your group would fit the journal's scope well, so I would like \
-to invite you to submit one.
+Would you consider submitting a {invite} for consideration? {scope} The choice to \
+submit is entirely yours, and every submission is assessed through the journal’s usual \
+editorial process. No invitation guarantees acceptance.
 
-{journal} publishes open-access research and is currently considering new submissions. \
-A research article, review, or conference paper arising from your work would be welcome. \
-If you are interested, simply reply to this email and I will send the author guidelines \
-and the submission link. If this is not the right fit, I would be grateful if you could \
-pass the invitation to a colleague.
+If you’d like to explore this, reply and I’ll send the author guidelines and details \
+about the submission process. {url}
 
-Thank you for your time.
+Thank you for considering it.
 
-Kind regards,
-{sender_name}
-{sender_title}, {journal}
-{sender_email}
+Best regards,
+{signature}
 
 If you would prefer not to receive further messages from us, reply with "unsubscribe" \
 and we will remove you from our list.
@@ -64,20 +60,16 @@ and we will remove you from our list.
 DEFAULT_FOLLOWUP_SUBJECT = "Re: {subject}"
 
 DEFAULT_FOLLOWUP_BODY = """\
-Dear {name},
+Dear {first_name},
 
-I wanted to follow up on my earlier message about submitting to {journal} — I know \
-inboxes get busy.
+I’m following up once on my invitation to consider a {invite} for {journal}. I know \
+you have many demands on your time, so there’s no need to reply if it isn’t a fit.
 
-If it would help, I am happy to send the author guidelines and the submission link, or \
-to answer any question about scope or timelines before you decide.
+If useful, I can send the author guidelines or answer questions about the journal’s \
+scope and submission process. There is no obligation to submit.
 
-If this is not the right fit, just let me know and I will stop following up.
-
-Kind regards,
-{sender_name}
-{sender_title}, {journal}
-{sender_email}
+Best regards,
+{signature}
 
 If you would prefer not to receive further messages from us, reply with "unsubscribe" \
 and we will remove you from our list.
@@ -319,20 +311,17 @@ def contact_from_row(row: dict[str, Any]) -> dict[str, Any]:
 
 
 def add_contacts(campaign_id: str, rows: Iterable[dict[str, Any]]) -> dict[str, int]:
-    """Import researchers into a campaign, skipping anyone already in it.
+    """Import researchers, skipping anyone already imported in any campaign.
 
-    Dedupe is by address inside the campaign: the same person must never receive
-    two copies of an invitation.
+    Normalized email and ORCID are stable cross-run identities. This prevents a
+    later search from creating a second outreach record for the same researcher.
     """
     added = skipped = suppressed = 0
     now = time.time()
     with db_lock:
-        existing = {
-            row["email"]
-            for row in db().execute(
-                "SELECT email FROM contacts WHERE campaign_id=?", (campaign_id,)
-            ).fetchall()
-        }
+        prior = db().execute("SELECT email, orcid FROM contacts").fetchall()
+        existing_emails = {str(row["email"] or "").strip().casefold() for row in prior}
+        existing_orcids = {str(row["orcid"] or "").strip().lower() for row in prior if row["orcid"]}
         blocked = {
             row["email"]
             for row in db().execute("SELECT email FROM suppressions").fetchall()
@@ -345,10 +334,14 @@ def add_contacts(campaign_id: str, rows: Iterable[dict[str, Any]]) -> dict[str, 
             if record["email"] in blocked:
                 suppressed += 1
                 continue
-            if record["email"] in existing:
+            email_key = record["email"].strip().casefold()
+            orcid_key = record["orcid"].strip().lower()
+            if email_key in existing_emails or (orcid_key and orcid_key in existing_orcids):
                 skipped += 1
                 continue
-            existing.add(record["email"])
+            existing_emails.add(email_key)
+            if orcid_key:
+                existing_orcids.add(orcid_key)
             db().execute(
                 "INSERT INTO contacts (id, campaign_id, researcher_id, name, email,"
                 " institution, country, country_code, topic, orcid, citation_count,"
@@ -522,12 +515,43 @@ def update_contact(contact_id: str, **fields: Any) -> None:
         )
 
 
+def _bare_address(address: str) -> str:
+    """``name+tag@host`` and ``name@host`` are one mailbox (RFC 5233 subaddressing).
+
+    A reply is rewritten to the bare address by the provider, so an invitation
+    sent to ``name+tag@`` often comes back from ``name@``.
+    """
+    text = str(address or "").strip().lower()
+    local, sep, domain = text.partition("@")
+    if sep and "+" in local:
+        local = local.split("+", 1)[0]
+    return f"{local}@{domain}" if sep else text
+
+
 def find_contact_by_email(email: str) -> dict[str, Any] | None:
+    address = str(email or "").strip()
+    if not address:
+        return None
     with db_lock:
         row = db().execute(
             "SELECT * FROM contacts WHERE LOWER(email)=LOWER(?) ORDER BY created_at DESC",
-            (email.strip(),),
+            (address,),
         ).fetchone()
+        if row is None:
+            # The subaddressed form of the same mailbox — but only when exactly
+            # one contact owns it: two people sharing an address is not a match.
+            bare = _bare_address(address)
+            local, sep, domain = bare.partition("@")
+            if sep and local:
+                escaped = (local.replace("\\", "\\\\").replace("%", "\\%")
+                           .replace("_", "\\_"))
+                rows = db().execute(
+                    "SELECT * FROM contacts WHERE LOWER(email)=? OR LOWER(email) LIKE ?"
+                    " ESCAPE '\\'",
+                    (bare, f"{escaped}+%@{domain}"),
+                ).fetchall()
+                if len(rows) == 1:
+                    row = rows[0]
     return _contact_row(row) if row else None
 
 
@@ -648,6 +672,36 @@ def messages_by_rfc_ids(ids: Iterable[str]) -> list[dict[str, Any]]:
             values,
         ).fetchall()
     return [dict(row) for row in rows]
+
+
+_REPLY_PREFIX = re.compile(r"^\s*(?:re|fwd?|aw|sv)\s*:\s*", re.IGNORECASE)
+
+
+def normalise_subject(subject: str) -> str:
+    """A subject as a reply carries it: Re:/Fwd: prefixes stripped, folded."""
+    text = re.sub(r"\s+", " ", str(subject or "")).strip()
+    while True:
+        stripped = _REPLY_PREFIX.sub("", text, count=1)
+        if stripped == text:
+            return text.casefold()
+        text = stripped
+
+
+def messages_by_subject(subject: str) -> list[dict[str, Any]]:
+    """Sent messages written with this subject, Re:/Fwd: prefixes ignored.
+
+    Gmail rewrites Message-ID on API sends, so a reply's threading headers
+    name ids we never stored; the subject we wrote is then the only evidence
+    of whose thread it is. Callers must treat more than one owner as no match.
+    """
+    key = normalise_subject(subject)
+    if not key:
+        return []
+    with db_lock:
+        rows = db().execute(
+            "SELECT campaign_id, contact_id, subject FROM messages WHERE status='sent'"
+        ).fetchall()
+    return [dict(row) for row in rows if normalise_subject(row["subject"]) == key]
 
 
 def approve_messages(campaign_id: str, message_ids: Iterable[str] | None = None) -> int:

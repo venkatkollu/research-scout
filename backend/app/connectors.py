@@ -468,6 +468,21 @@ def disconnect(cid: str) -> None:
 # ------------------------------------------------------------------ OAuth
 
 
+def reset_oauth_config(cid: str) -> None:
+    """Clear OAuth app credentials and tokens so the connector can be reconfigured."""
+    entry = _require(cid)
+    if entry["kind"] != "oauth":
+        raise ConnectorError("Reset is only available for OAuth connectors")
+    if cid in _OAUTH_DB:
+        oauth.delete_tokens(cid)
+    if cid in _GOOGLE_FAMILY:
+        _mutate("google", remove=("client_id", "client_secret", "tokens"))
+        if cid == "gmail":
+            _mutate("gmail", remove=("cursor",))
+    else:
+        _mutate(cid, remove=("client_id", "client_secret", "tokens", "cursor"))
+
+
 _OAUTH_STATES: dict[str, dict[str, Any]] = {}
 
 

@@ -1,10 +1,15 @@
 """Write the invitation and its follow-ups, per researcher.
 
 Two paths, chosen at runtime: an OpenAI-compatible chat model (the key saved in the
-UI, falling back to ``.env``) rewrites the copy from the researcher's own evidenced
-fields, and a deterministic template fills the same placeholders when no key is
+UI, falling back to ``.env``) drafts from the researcher's own evidenced fields,
+and a deterministic template fills the same placeholders when no key is
 configured or the call fails. Both produce the same shape, so a campaign never
 stops because a provider is down.
+
+The editor's saved templates (the Templates screen) are the system prompt the
+model follows: wording, order and tone come from them, the facts come from the
+run, and any ``{placeholder}`` the model echoes back is filled with the same
+values the template path uses — so no tag reaches a real inbox.
 
 The rules that keep an invitation honest are enforced on both paths: every fact
 comes from the run's metadata, nothing is quoted as if we read the paper, and the
@@ -20,6 +25,7 @@ from typing import Any
 
 from ..core import http
 from ..core.local import active_writer
+from ..core.mailer import cut_quoted
 from ..campaigns import (
     DEFAULT_BODY,
     DEFAULT_FOLLOWUP_BODY,
@@ -131,8 +137,10 @@ def values_for(row: dict[str, Any], config: dict[str, Any], topic: str) -> dict[
         "sender_email": sender_email,
         "signature": signature or "The editorial team",
         "invite": str(config.get("invite_kind") or "article"),
-        "scope": str(config.get("journal_scope") or ""),
-        "url": str(config.get("journal_url") or ""),
+        "scope": (f"The journal’s scope includes {config['journal_scope'].strip()}."
+                  if str(config.get("journal_scope") or "").strip() else ""),
+        "url": (f"Submission information: {config['journal_url'].strip()}"
+                if str(config.get("journal_url") or "").strip() else ""),
     }
 
 
@@ -163,8 +171,55 @@ def _format_affiliation(ctx: dict[str, Any]) -> str:
     return f", {place}" if place else ""
 
 
+def _template_for(config: dict[str, Any] | None, *, followup: bool) -> str:
+    """The editor's saved copy for this message. Empty when nothing usable is saved."""
+    if not config:
+        return ""
+    subject = str(config.get("followup_subject" if followup else "subject_template") or "").strip()
+    body = str(config.get("followup_body" if followup else "body_template") or "").strip()
+    if not subject or not body:
+        return ""
+    return f"Subject: {subject}\n\n{body}"
+
+
+def _system(config: dict[str, Any] | None, *, followup: bool) -> str:
+    """The system prompt: the honesty rules, plus the editor's own template to follow.
+
+    The Templates screen exists to edit this — without a saved template the model
+    falls back to the built-in wording, with one it writes in the editor's voice.
+    """
+    block = _template_for(config, followup=followup)
+    if not block:
+        return SYSTEM_PROMPT
+    return (
+        f"{SYSTEM_PROMPT} "
+        "The editor has written the copy below. Follow its wording, order and tone; "
+        "fill every {placeholder} only with the facts given in the message, and when a "
+        "fact is missing drop that sentence rather than inventing it. "
+        "The rules above still apply to the finished email.\n\n"
+        f"TEMPLATE TO FOLLOW\n{block}"
+    )
+
+
+def fill_placeholders(text: str, values: dict[str, str]) -> str:
+    """Fill any {tag} the model echoed literally, using the template path's values.
+
+    The model is handed a template full of tags, so a leftover one would otherwise
+    reach a real inbox as text. A brace the model wrote that is not a tag at all
+    leaves the draft untouched rather than raising.
+    """
+    if not text or "{" not in text:
+        return text
+    try:
+        return render(text, values).strip()
+    except (ValueError, IndexError, KeyError):
+        return text
+
+
 def _messages(ctx: dict[str, Any], *, followup: bool = False,
+              config: dict[str, Any] | None = None,
               original_subject: str = "", step: int = 1) -> list[dict[str, str]]:
+    system = _system(config, followup=followup)
     if followup:
         user = FOLLOWUP_PROMPT.format(
             name=ctx["name"] or "the researcher",
@@ -194,7 +249,7 @@ def _messages(ctx: dict[str, Any], *, followup: bool = False,
             email=ctx["email"] or "their address",
         )
     return [
-        {"role": "system", "content": SYSTEM_PROMPT},
+        {"role": "system", "content": system},
         {"role": "user", "content": user},
     ]
 
@@ -265,7 +320,13 @@ async def draft_initial(
         writer = active_writer()
         if writer:
             try:
-                draft = await _llm_draft(writer, _messages(_context(row, config, topic)))
+                draft = await _llm_draft(
+                    writer, _messages(_context(row, config, topic), config=config)
+                )
+                draft = {
+                    "subject": fill_placeholders(draft["subject"], values)[:200],
+                    "body": fill_placeholders(draft["body"], values),
+                }
                 return {**draft, "via": "llm", "provider": writer["label"],
                         "model": writer["model"], "error": None}
             except Exception as exc:  # noqa: BLE001 — a dead provider must still yield a draft
@@ -290,11 +351,18 @@ async def draft_followup(
         writer = active_writer()
         if writer:
             try:
+                values["subject"] = original_subject
+                values["step"] = str(step)
                 ctx = _context(row, config, topic)
                 draft = await _llm_draft(
                     writer,
-                    _messages(ctx, followup=True, original_subject=original_subject, step=step),
+                    _messages(ctx, followup=True, config=config,
+                              original_subject=original_subject, step=step),
                 )
+                draft = {
+                    "subject": fill_placeholders(draft["subject"], values)[:200],
+                    "body": fill_placeholders(draft["body"], values),
+                }
                 return {**draft, "via": "llm", "provider": writer["label"],
                         "model": writer["model"], "error": None}
             except Exception as exc:  # noqa: BLE001
@@ -440,16 +508,9 @@ def time_str(ts: float) -> str:
 
 def strip_quotes(body: str, limit: int = 1200) -> str:
     """Trim the reply to what matters: drop the original we sent, keep theirs."""
-    text = body or ""
-    # Cut at the first "On ... wrote:" / "-----Original Message-----" style header.
-    cut = re.search(
-        r"\n(-{3,}\s*original message|on .{10,120}wrote:|from: .{1,80}\nsent:)|\n_{5,}",
-        text,
-        flags=re.IGNORECASE,
-    )
-    if cut:
-        text = text[: cut.start()]
-    return text.strip()[:limit]
+    # The same cut the opt-out check uses: it finds "On ... wrote:" even when a
+    # client glues the whole reply onto one line (Gmail's API does).
+    return cut_quoted(body).strip()[:limit]
 
 
 def as_json(value: Any) -> str:

@@ -84,6 +84,52 @@ const MSG_STYLES: Record<string, string> = {
 
 const CONTACT_STATUSES = Object.keys(CONTACT_STATUS_LABELS) as ContactStatus[]
 
+const REPLY_CLASS_LABELS: Record<string, string> = {
+  interested: 'Interested',
+  later: 'Ask again later',
+  declined: 'Declined',
+  wrong_person: 'Wrong person',
+  out_of_office: 'Out of office',
+  bounce: 'Bounce',
+  unsubscribe: 'Unsubscribe',
+  question: 'Question',
+  unclear: 'Unclear — read it',
+}
+
+const COMPONENT_LABELS: Record<string, string> = {
+  topic_similarity: 'Topic match',
+  recency: 'Recent papers',
+  authorship_position: 'Authorship position',
+  email_confidence: 'Email confidence',
+}
+
+function pct(value: unknown) {
+  const n = Number(value)
+  return Number.isFinite(n) ? `${Math.round(n * 100)}%` : '—'
+}
+
+function ReplyClassBadge({ replyClass, confidence }: { replyClass?: string | null; confidence?: number | null }) {
+  if (!replyClass) return null
+  const low = typeof confidence === 'number' && confidence < 0.6
+  return (
+    <span
+      className={`inline-flex items-center gap-1 rounded-sm border px-1.5 py-0.5 text-[10.5px] font-medium ${
+        low
+          ? 'border-warn-line bg-warn-soft text-warn'
+          : replyClass === 'interested'
+            ? 'border-good-line bg-good-soft text-good'
+            : replyClass === 'declined' || replyClass === 'unsubscribe'
+              ? 'border-bad-line bg-bad-soft text-bad'
+              : 'border-line-strong bg-wash text-muted'
+      }`}
+      title="Reply intent from the classifier. It never sends an automatic answer."
+    >
+      {REPLY_CLASS_LABELS[replyClass] ?? replyClass}
+      {typeof confidence === 'number' ? ` · ${pct(confidence)}` : ''}
+    </span>
+  )
+}
+
 function StatusChip({ status }: { status: string }) {
   return (
     <span
@@ -633,7 +679,10 @@ export function CampaignDetail({
           </div>
         </div>
 
-        <div className="flex flex-wrap items-center gap-2">
+        <div className="grid w-full gap-2 lg:grid-cols-[minmax(0,1fr)_auto]">
+          <div className="rounded-md border border-line bg-wash/40 p-2">
+            <div className="mb-1.5 px-1 text-[10px] font-semibold uppercase tracking-[0.07em] text-faint">Email workflow</div>
+            <div className="flex flex-wrap items-center gap-2">
           <Button
             variant="outline"
             size="sm"
@@ -685,6 +734,11 @@ export function CampaignDetail({
           >
             <RefreshCw className="size-3.5" /> Check replies
           </Button>
+            </div>
+          </div>
+          <div className="rounded-md border border-line p-2">
+            <div className="mb-1.5 px-1 text-[10px] font-semibold uppercase tracking-[0.07em] text-faint">Tools</div>
+            <div className="flex flex-wrap items-center gap-2">
           <Button
             variant="outline"
             size="sm"
@@ -728,6 +782,8 @@ export function CampaignDetail({
           >
             <Download className="size-3.5" /> Export
           </a>
+            </div>
+          </div>
         </div>
       </div>
 
@@ -889,6 +945,13 @@ export function CampaignDetail({
           </button>
         ))}
       </div>
+      <p className="-mt-2 text-[11.5px] text-faint">
+        {tab === 'contacts'
+          ? 'Find people, track each contact’s status, and open a record to view the full email thread.'
+          : tab === 'review'
+            ? 'Edit and approve invitation or follow-up drafts here. Only approved messages can be sent.'
+            : 'A chronological log of drafts, sends, replies, follow-ups, and campaign changes.'}
+      </p>
 
       {/* ----------------------------------------------------------- contacts */}
       {tab === 'contacts' ? (
@@ -1420,6 +1483,98 @@ export function CampaignDetail({
                 </div>
               </div>
 
+              <section className="rounded-sm border border-line bg-paper px-3 py-3">
+                <div className="flex flex-wrap items-center gap-2">
+                  <h3 className="text-[11px] font-semibold uppercase tracking-[0.06em] text-muted">
+                    Quality and checks
+                  </h3>
+                  {selected.relevance_score !== null && selected.relevance_score !== undefined ? (
+                    <span
+                      className="ml-auto font-mono text-[12px] text-ink"
+                      title="Relevance score from 0 to 1. The goal threshold is shown in Settings → Autonomy."
+                    >
+                      relevance {pct(selected.relevance_score)}
+                    </span>
+                  ) : null}
+                  {selected.verified === 1 || selected.verified === true ? (
+                    <span className="rounded-sm border border-good-line bg-good-soft px-1.5 py-0.5 text-[10.5px] font-medium text-good">
+                      Draft verified
+                    </span>
+                  ) : selected.verified === 0 || selected.verified === false ? (
+                    <span className="rounded-sm border border-warn-line bg-warn-soft px-1.5 py-0.5 text-[10.5px] font-medium text-warn">
+                      Needs review
+                    </span>
+                  ) : (
+                    <span className="rounded-sm border border-line-strong bg-wash px-1.5 py-0.5 text-[10.5px] font-medium text-muted">
+                      Not verified yet
+                    </span>
+                  )}
+                </div>
+                {selected.relevance_components &&
+                Object.keys(selected.relevance_components).length ? (
+                  <div className="mt-2 flex flex-wrap gap-x-4 gap-y-1 text-[11.5px] text-muted">
+                    {Object.entries(selected.relevance_components).map(([key, value]) => (
+                      <span key={key}>
+                        {COMPONENT_LABELS[key] ?? key}:{' '}
+                        <span className="font-mono text-ink">{pct(value)}</span>
+                      </span>
+                    ))}
+                  </div>
+                ) : (
+                  <p className="mt-1.5 text-[11.5px] text-faint">
+                    Not scored yet. Goals score contacts before drafting.
+                  </p>
+                )}
+                {selected.email_checks && Object.keys(selected.email_checks).length ? (
+                  <div className="mt-2 border-t border-line pt-2 text-[11.5px]">
+                    <div className="text-[10.5px] font-semibold uppercase tracking-[0.06em] text-faint">
+                      Email checks
+                    </div>
+                    <div className="mt-1 flex flex-wrap gap-x-4 gap-y-1 text-muted">
+                      <span>
+                        Syntax:{' '}
+                        <span className={selected.email_checks.syntax ? 'text-good' : 'text-bad'}>
+                          {selected.email_checks.syntax ? 'valid' : 'invalid'}
+                        </span>
+                      </span>
+                      <span>
+                        MX record:{' '}
+                        <span
+                          className={
+                            selected.email_checks.mx === true
+                              ? 'text-good'
+                              : selected.email_checks.mx === false
+                                ? 'text-bad'
+                                : 'text-warn'
+                          }
+                        >
+                          {selected.email_checks.mx === true
+                            ? 'found'
+                            : selected.email_checks.mx === false
+                              ? 'missing'
+                              : 'unknown'}
+                        </span>
+                      </span>
+                      {selected.email_checks.source_age_days !== undefined &&
+                      selected.email_checks.source_age_days !== null ? (
+                        <span>
+                          Email source age:{' '}
+                          <span className="font-mono text-ink">
+                            {String(selected.email_checks.source_age_days)} days
+                          </span>
+                        </span>
+                      ) : null}
+                    </div>
+                    {Array.isArray(selected.email_checks.reasons) &&
+                    selected.email_checks.reasons.length ? (
+                      <p className="mt-1 text-[11.5px] text-warn">
+                        {selected.email_checks.reasons.map(String).join(' · ')}
+                      </p>
+                    ) : null}
+                  </div>
+                ) : null}
+              </section>
+
               {selected.reply_at ? (
                 <div className="rounded-sm border border-good-line bg-good-soft px-3 py-2.5">
                   <div className="flex items-center gap-2 text-[12px] font-semibold text-good">
@@ -1427,6 +1582,18 @@ export function CampaignDetail({
                     Replied {timeAgo(selected.reply_at)}
                     {selected.reply_from ? (
                       <span className="font-normal text-muted">from {selected.reply_from}</span>
+                    ) : null}
+                  </div>
+                  <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
+                    <ReplyClassBadge
+                      replyClass={selected.reply_class}
+                      confidence={selected.reply_confidence}
+                    />
+                    {selected.reply_class &&
+                    (selected.reply_confidence ?? 1) < 0.6 ? (
+                      <span className="text-[11px] text-warn">
+                        Low confidence — read the reply yourself.
+                      </span>
                     ) : null}
                   </div>
                   {selected.reply_snippet ? (

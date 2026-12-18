@@ -614,16 +614,38 @@ OPT_OUT_PHRASES = (
 )
 
 
+#: Where a mail client attaches the quoted original they replied to. Gmail's API
+#: hands back a whole reply as ONE line — ``mine On <who>, <addr> wrote: > theirs``
+#: — so this must match without relying on a newline in front of the header.
+_QUOTE_HEADER = re.compile(
+    r"\bon\s+.{8,160}?\s+wrote\s*:\s*(?=>|$)"
+    r"|-{3,}\s*(?:original|forwarded) message"
+    r"|_{5,}"
+    r"|\bfrom:\s+.{0,60}?<?[^<>\s]+@[^<>\s]+",
+    re.IGNORECASE | re.MULTILINE,
+)
+
+
+def cut_quoted(body: str) -> str:
+    """Everything written before the quoted original, newlines or not.
+
+    Conservative: it only ever removes text, never keeps quoted text in — a
+    missed header leaves the quote in (no opt-out invented), an early cut only
+    shortens what we read.
+    """
+    text = body or ""
+    match = _QUOTE_HEADER.search(text)
+    return text[: match.start()] if match else text
+
+
 def _own_text(body: str) -> str:
     """Only the new text a person typed: drop quoted lines and the quoted original."""
-    text = body or ""
+    text = cut_quoted(body or "")
     lines: list[str] = []
     for line in text.splitlines():
         stripped = line.strip()
         if stripped.startswith(">"):
             continue
-        if re.match(r"^(-{2,}\s*original message|-{2,}\s*forwarded message|_{5,})", stripped, re.I):
-            break
         if re.match(r"^on .{8,140}\s+wrote:\s*$", stripped, re.I):
             break
         if stripped.lower() == "from:" or re.match(r"^from:\s+.+@", stripped, re.I):

@@ -86,12 +86,27 @@ def test_import_skips_people_without_an_address(campaign):
         researcher(researcher_id="r3", full_name="Ada Okonkwo",  # same address
                    email_public="ada@example.edu"),
         researcher(researcher_id="r4", full_name="Bo Chen",
-                   email_public="bo@example.edu", citation_count=300),
+                   email_public="bo@example.edu", citation_count=300,
+                   orcid="0000-0001-1111-2222"),
     ])
     assert added == {"added": 2, "skipped": 2, "suppressed": 0}
     rows, total = campaigns.list_contacts(campaign["id"])
     assert total == 2
     assert {row["name"] for row in rows} == {"Ada Okonkwo", "Bo Chen"}
+
+
+def test_researcher_is_not_imported_again_from_a_later_search(fresh_db, campaign):
+    campaigns.add_contacts(campaign["id"], [researcher()])
+    store.create_job("job2", "related topic", {})
+    later = campaigns.create_campaign("job2", "Later search", dict(CONFIG))
+    result = campaigns.add_contacts(later["id"], [
+        researcher(researcher_id="new-run-id", email_public=" ADA@EXAMPLE.EDU "),
+        researcher(researcher_id="another-id", email_public="different@example.edu",
+                   orcid="0000-0002-1825-0097"),
+        researcher(researcher_id="new-person", email_public="new@example.edu",
+                   orcid="0000-0001-1111-2222"),
+    ])
+    assert result == {"added": 1, "skipped": 2, "suppressed": 0}
 
 
 def test_lead_rows_put_the_most_cited_first():
@@ -204,6 +219,8 @@ def test_unknown_contact_status_is_rejected(campaign):
 
 
 def _sent_contact(campaign, *, hours_ago: float, followups: int = 0, **row):
+    if "orcid" not in row:
+        row["orcid"] = f"0000-0001-{len(campaigns.list_contacts(campaign['id'])[0]) + 1:04d}-2222"
     campaigns.add_contacts(campaign["id"], [researcher(**row)])
     contact = campaigns.list_contacts(campaign["id"])[0][0]
     message = campaigns.save_message(campaign["id"], contact["id"],
@@ -279,10 +296,12 @@ def test_an_unknown_placeholder_renders_empty_instead_of_raising():
 
 def test_template_initial_uses_only_what_we_hold():
     draft = campaign_copy.template_initial(researcher(), dict(CONFIG), "perovskite")
-    assert "Ada Okonkwo" in draft["body"]
+    assert "Dear Ada," in draft["body"]
     assert "Journal of Applied Materials" in draft["body"]
     assert "unsubscribe" in draft["body"]
-    assert draft["subject"].startswith("Invitation to submit")
+    assert "submission invitation" in draft["subject"].lower()
+    assert "open-access" not in draft["body"]
+    assert "usual editorial process" in draft["body"]
     # Nothing invented: no fake phone number, no fake DOI, no invented finding.
     assert "http://example.edu/" not in draft["body"]
 
@@ -309,8 +328,84 @@ async def test_a_keyless_run_still_produces_a_complete_draft():
     assert draft["via"] == "template"
     assert draft["error"] is None
     assert draft["subject"] and draft["body"]
-    assert "Ada Okonkwo" in draft["body"]
+    assert "Dear Ada," in draft["body"]
     assert "sam@journal.example" in draft["body"]
+
+
+# --------------------------------------------------- the template as system prompt
+
+
+def test_the_saved_template_becomes_the_system_prompt():
+    config = dict(
+        CONFIG,
+        subject_template="Your {topic} work and {journal}",
+        body_template="Dear {first_name}, our own opening line. {signature}",
+    )
+    system = campaign_copy._system(config, followup=False)
+    # The honesty rules stay; the editor's copy is added for the model to follow.
+    assert "JSON object" in system
+    assert "Your {topic} work and {journal}" in system
+    assert "our own opening line" in system
+    # With nothing saved the model keeps the built-in wording.
+    assert campaign_copy._system(dict(CONFIG), followup=False) == campaign_copy.SYSTEM_PROMPT
+    assert campaign_copy._system(None, followup=False) == campaign_copy.SYSTEM_PROMPT
+
+
+def test_a_followup_is_driven_by_the_followup_template():
+    config = dict(
+        CONFIG,
+        subject_template="Invitation about {topic}",
+        body_template="Dear {first_name}, the invitation.",
+        followup_subject="Second look at {journal}",
+        followup_body="Dear {first_name}, a short nudge.",
+    )
+    system = campaign_copy._system(config, followup=True)
+    assert "Second look at {journal}" in system
+    assert "a short nudge" in system
+    assert "the invitation." not in system
+
+
+async def test_ai_drafts_follow_the_template_and_fill_what_it_left(monkeypatch):
+    """The template reaches the system prompt, and no {tag} survives into the email."""
+    seen: dict[str, list[dict[str, str]]] = {}
+
+    async def fake_llm(writer, messages):
+        seen["messages"] = messages
+        return {"subject": "Hello {first_name}",
+                "body": "Dear {first_name}, about {top_paper}. Regards, {signature}"}
+
+    monkeypatch.setattr(
+        campaign_copy, "active_writer",
+        lambda: {"label": "Test", "model": "m", "base_url": "http://x", "api_key": ""},
+    )
+    monkeypatch.setattr(campaign_copy, "_llm_draft", fake_llm)
+    config = dict(
+        CONFIG, use_llm=True,
+        subject_template="About {topic} at {institution}",
+        body_template="Dear {first_name}, our own wording.",
+    )
+    draft = await campaign_copy.draft_initial(researcher(), config, "perovskite")
+
+    assert draft["via"] == "llm" and draft["error"] is None
+    assert seen["messages"][0]["role"] == "system"
+    assert "our own wording" in seen["messages"][0]["content"]
+    # Leftover tags are rendered with the same values the template path uses.
+    assert draft["subject"] == "Hello Ada"
+    assert draft["body"].startswith("Dear Ada, about Stability of perovskite cells.")
+    assert "{" not in draft["subject"] and "{" not in draft["body"]
+
+
+async def test_a_malformed_brace_in_a_draft_does_not_crash(monkeypatch):
+    async def fake_llm(writer, messages):
+        return {"subject": "Hello", "body": "A brace { that is not a tag, kept."}
+
+    monkeypatch.setattr(
+        campaign_copy, "active_writer",
+        lambda: {"label": "Test", "model": "m", "base_url": "http://x", "api_key": ""},
+    )
+    monkeypatch.setattr(campaign_copy, "_llm_draft", fake_llm)
+    draft = await campaign_copy.draft_initial(researcher(), dict(CONFIG, use_llm=True), "x")
+    assert draft["body"] == "A brace { that is not a tag, kept."
 
 
 def test_handoff_note_carries_the_person_and_their_reply():
@@ -469,6 +564,86 @@ def test_a_reply_is_also_matched_when_threading_headers_are_lost(campaign):
     assert campaigns.get_contact(campaign["id"], contact["id"])["status"] == "replied"
 
 
+def test_a_reply_from_the_bare_address_reaches_a_subaddressed_contact(campaign):
+    """Gmail rewrites the From to the bare mailbox; we wrote to ``name+tag@``."""
+    campaigns.add_contacts(campaign["id"], [researcher(email_public="ada+news@example.edu")])
+    contact = campaigns.list_contacts(campaign["id"])[0][0]
+    message = campaigns.save_message(campaign["id"], contact["id"],
+                                     subject="Invitation", body="b")
+    campaigns.mark_sent(message["id"], "<ours@journal.example>")
+    campaigns.update_contact(contact["id"], status="sent", last_sent_at=time.time())
+
+    summary = campaigns_runner._apply_incoming([
+        _inbound(references=[], in_reply_to="", subject="Hello there"),
+    ])
+    assert summary["replies"] == 1
+    assert campaigns.get_contact(campaign["id"], contact["id"])["status"] == "replied"
+
+
+def test_two_contacts_sharing_a_mailbox_are_not_confused_by_a_reply(campaign):
+    campaigns.add_contacts(campaign["id"], [
+        researcher(email_public="ada+one@example.edu"),
+        researcher(researcher_id="r2", full_name="Bo Chen",
+                   email_public="ada+two@example.edu", citation_count=900,
+                   orcid="0000-0001-2222-3333"),
+    ])
+    summary = campaigns_runner._apply_incoming([
+        _inbound(references=[], in_reply_to="", subject="Nothing we wrote"),
+    ])
+    assert summary["unmatched"] == 1
+    assert summary["replies"] == 0
+
+
+def test_a_reply_is_matched_by_the_subject_we_wrote(campaign):
+    """Gmail rewrites Message-ID on API sends: the echoed headers name ids
+    we never stored, so the subject is the only evidence left."""
+    campaigns.add_contacts(campaign["id"], [researcher()])
+    contact = campaigns.list_contacts(campaign["id"])[0][0]
+    message = campaigns.save_message(campaign["id"], contact["id"],
+                                     subject="A submission invitation: Perovskite",
+                                     body="b")
+    campaigns.mark_sent(message["id"], "<rewritten-by@gmail.com>")
+    campaigns.update_contact(contact["id"], status="sent", last_sent_at=time.time())
+
+    summary = campaigns_runner._apply_incoming([
+        _inbound(from_addr="stranger@peer.example", references=[], in_reply_to="",
+                 subject="Re: Re: A submission invitation: Perovskite"),
+    ])
+    assert summary["replies"] == 1
+    assert campaigns.get_contact(campaign["id"], contact["id"])["status"] == "replied"
+
+
+def test_an_ambiguous_subject_is_not_guessed(campaign):
+    campaigns.add_contacts(campaign["id"], [
+        researcher(),
+        researcher(researcher_id="r2", full_name="Bo Chen",
+                   email_public="bo@example.edu", citation_count=900,
+                   orcid="0000-0001-2222-3333"),
+    ])
+    for contact in campaigns.list_contacts(campaign["id"])[0]:
+        message = campaigns.save_message(campaign["id"], contact["id"],
+                                         subject="Invitation", body="b")
+        campaigns.mark_sent(message["id"], "<ours@journal.example>")
+        campaigns.update_contact(contact["id"], status="sent", last_sent_at=time.time())
+
+    summary = campaigns_runner._apply_incoming([
+        _inbound(from_addr="stranger@peer.example", references=[], in_reply_to="",
+                 subject="Re: Invitation"),
+    ])
+    assert summary["unmatched"] == 1
+    assert summary["replies"] == 0
+
+
+def test_normalise_subject_strips_only_reply_prefixes():
+    assert campaigns.normalise_subject("Re: Re: Invitation") == "invitation"
+    assert campaigns.normalise_subject("FW: Invitation") == "invitation"
+    assert campaigns.normalise_subject("  Aw:   Invitation  ") == "invitation"
+    assert campaigns.normalise_subject("A submission invitation: topic") == (
+        "a submission invitation: topic"
+    )
+    assert campaigns.normalise_subject("") == ""
+
+
 def test_a_reply_cancels_the_drafts_that_must_never_go_out(campaign):
     campaigns.add_contacts(campaign["id"], [researcher()])
     contact = campaigns.list_contacts(campaign["id"])[0][0]
@@ -563,8 +738,10 @@ def test_mail_from_a_stranger_is_left_alone(campaign):
 def test_campaign_stats_read_as_a_funnel(campaign):
     campaigns.add_contacts(campaign["id"], [
         researcher(),
-        researcher(researcher_id="2", email_public="b@example.edu", citation_count=900),
-        researcher(researcher_id="3", email_public="c@example.edu", citation_count=800),
+            researcher(researcher_id="2", email_public="b@example.edu", citation_count=900,
+                       orcid="0000-0001-2222-3333"),
+            researcher(researcher_id="3", email_public="c@example.edu", citation_count=800,
+                       orcid="0000-0001-3333-4444"),
     ])
     rows, _ = campaigns.list_contacts(campaign["id"])
     for index, contact in enumerate(rows):

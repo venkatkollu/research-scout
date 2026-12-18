@@ -57,7 +57,7 @@ def _connect_google():
 # ------------------------------------------------------------------ state
 
 
-def test_connector_rows_mask_secrets_and_show_redirect(local_file):
+def test_connector_rows_mask_secrets_and_show_redirect(fresh_db, local_file):
     connectors.save_config("gmail", {
         "client_id": "client-123", "client_secret": "super-secret-value",
     })
@@ -77,7 +77,7 @@ def test_connector_rows_mask_secrets_and_show_redirect(local_file):
     assert connectors._section("slack")["webhook_url"].startswith("https://hooks.slack.com")
 
 
-def test_google_connectors_share_account(local_file):
+def test_google_connectors_share_account(fresh_db, local_file):
     _connect_google()
     rows = {row["id"]: row for row in connectors.connector_rows("http://localhost:8000")}
     for cid in ("gmail", "google_sheets", "google_calendar"):
@@ -104,7 +104,7 @@ def test_auth_url_requires_credentials_and_sets_state(local_file):
 # ------------------------------------------------------------------ transport
 
 
-def test_transport_resolution(local_file, monkeypatch):
+def test_transport_resolution(fresh_db, local_file, monkeypatch):
     monkeypatch.setattr(connectors.mailer, "smtp_config", lambda: None)
     monkeypatch.setattr(connectors.mailer, "imap_config", lambda: None)
     assert connectors.mail_send_ready() == {"ready": False, "via": ""}
@@ -126,7 +126,7 @@ def test_transport_resolution(local_file, monkeypatch):
 # ------------------------------------------------------------------ Gmail
 
 
-def test_gmail_send_builds_mime_and_posts_raw(local_file, monkeypatch):
+def test_gmail_send_builds_mime_and_posts_raw(fresh_db, local_file, monkeypatch):
     _connect_google()
     captured = {}
 

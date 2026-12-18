@@ -94,6 +94,42 @@ def test_detect_opt_out_ignores_quoted_original_with_unsubscribe_line():
     assert mailer.detect_opt_out("> unsubscribe\n") is False
 
 
+def test_detect_opt_out_reads_a_reply_glued_to_one_line():
+    """Gmail's API returns a whole reply as ONE line: their words, then
+    ``On ... wrote:``, then our own invitation quoted with ``>`` — whose
+    opt-out line must never be read as theirs."""
+    body = (
+        "Thank you for your email On Fri, 18 Dec, 2026, 13:06 kollu venkat, "
+        "<venkatkollu678@gmail.com> wrote: > Dear Diego, > > I'm writing on "
+        "behalf of skynext, reaching out because your published work may be "
+        "relevant. > > If you would prefer not to receive further messages, "
+        "reply with \"unsubscribe\" and we will remove you from our list. >"
+    )
+    assert mailer.detect_opt_out(body) is False
+    assert mailer._own_text(body).strip() == "Thank you for your email"
+
+
+def test_detect_opt_out_still_sees_an_opt_out_before_a_glued_quote():
+    body = (
+        "Please unsubscribe me On Fri, 18 Dec, 2026, 13:06 Sam Rivera, "
+        "<sam@journal.example> wrote: > Dear Ada, > > Would you consider "
+        "submitting an article? > > reply with \"unsubscribe\" if you'd "
+        "rather we stopped writing. >"
+    )
+    assert mailer.detect_opt_out(body) is True
+
+
+def test_strip_quotes_trims_a_reply_glued_to_one_line():
+    body = (
+        "Hyy thanks for reaching out to me On Fri, 18 Dec, 2026, 13:06 kollu "
+        "venkat, <venkatkollu678@gmail.com> wrote: > Dear Elena, > > I'm kollu "
+        "venkat, writing on behalf of skynext. >"
+    )
+    trimmed = campaign_copy.strip_quotes(body)
+    assert trimmed == "Hyy thanks for reaching out to me"
+    assert "kollu venkat" not in trimmed
+
+
 # ------------------------------------------------------------------ suppression list
 
 

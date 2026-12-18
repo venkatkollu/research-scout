@@ -159,7 +159,10 @@ MIGRATIONS: list[tuple[int, str]] = [
 ]
 
 _lock = threading.RLock()
-_ready_for: int | None = None
+#: The connection whose autonomy tables are known to exist. Held by identity
+#: (and therefore strongly) — ``id()`` alone is not safe: a new sqlite3
+#: connection can land on a freed one's address and silently skip ``migrate``.
+_ready_conn: Any = None
 
 
 class PostgresConnection:
@@ -210,15 +213,15 @@ def backend() -> str:
 
 def connection() -> Any:
     """Return the active connection and make sure autonomy tables exist."""
-    global _ready_for
+    global _ready_conn
     pg = _pg_connection() if _pg_dsn() else None
     if pg is not None:
         conn = pg
     else:
         conn = store.db()
-    if _ready_for != id(conn):
+    if _ready_conn is not conn:
         migrate(conn)
-        _ready_for = id(conn)
+        _ready_conn = conn
     return conn
 
 
@@ -241,7 +244,7 @@ def _backup_before_migration(conn: Any) -> str:
 
 def migrate(conn: Any) -> list[int]:
     """Apply pending migrations. Returns the versions applied in this call."""
-    global _ready_for
+    global _ready_conn
     with _lock:
         conn.execute(
             "CREATE TABLE IF NOT EXISTS schema_migrations"
@@ -266,7 +269,7 @@ def migrate(conn: Any) -> list[int]:
                 (version, time.time()),
             )
             done.append(version)
-        _ready_for = id(conn)
+        _ready_conn = conn
         return done
 
 
@@ -297,5 +300,5 @@ def fetchall(sql: str, params: tuple[Any, ...] | list[Any] = ()) -> list[dict[st
 
 
 def reset_for_tests() -> None:
-    global _ready_for
-    _ready_for = None
+    global _ready_conn
+    _ready_conn = None

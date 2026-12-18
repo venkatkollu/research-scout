@@ -21,9 +21,12 @@ import {
   disconnectOAuth,
   fetchAccount,
   fetchConnectors,
+  fetchMailStatus,
   saveConnector,
+  resetConnector,
   saveSettings,
   testConnector,
+  testSmtp,
 } from '../api'
 import type { AccountState, ConnectorRow, ConnectorsResponse } from '../types'
 import { Button } from './ui'
@@ -40,9 +43,10 @@ const PROVIDER_LABELS: Record<string, string> = {
 }
 
 const TRANSPORT_LABELS: Record<string, string> = {
-  auto: 'Automatic — use a connected mail account',
+  auto: 'Automatic — recommended',
   gmail: 'Gmail',
   outlook: 'Microsoft 365 (Outlook)',
+  smtp: 'SMTP (configured mail server)',
 }
 
 const FIELD_LABELS: Record<string, string> = {
@@ -103,6 +107,7 @@ export function ConnectorsPanel() {
   const [error, setError] = useState<string | null>(null)
   const [flash, setFlash] = useState<string | null>(null)
   const [transportDraft, setTransportDraft] = useState('auto')
+  const [smtp, setSmtp] = useState({ host: '', port: '587', user: '', password: '', from: '', reply_to: '', starttls: true, ssl: false, password_set: false })
   const cancelPoll = useRef<{ cancelled: boolean } | null>(null)
 
   const apply = useCallback((response: ConnectorsResponse) => {
@@ -127,6 +132,16 @@ export function ConnectorsPanel() {
     fetchConnectors()
       .then(apply)
       .catch((err) => setError((err as Error).message))
+    fetchMailStatus().then((status) => {
+      const saved = status.smtp
+      if (saved) setSmtp((current) => ({
+        ...current,
+        host: saved.host || '', port: String(saved.port || 587), user: saved.user || '',
+        from: saved.from_addr || '', reply_to: saved.reply_to || '',
+        starttls: saved.starttls ?? true, ssl: saved.ssl ?? false,
+        password_set: saved.password_set,
+      }))
+    }).catch(() => undefined)
   }, [apply])
 
   const loadAccount = useCallback(() => {
@@ -219,6 +234,20 @@ export function ConnectorsPanel() {
       setFlash(`${row.label} saved.`)
       setSetupId(null)
     })
+
+  const reset = (row: ConnectorRow) => {
+    setMenuId(null)
+    const shared = row.provider === 'google'
+      ? ' Google OAuth credentials are shared, so other Google connectors will also need reconnecting.'
+      : ''
+    if (!window.confirm(`Reset ${row.label} setup? This clears its saved OAuth credentials and connection.${shared}`)) return
+    run(`reset-${row.id}`, async () => {
+      const response = await resetConnector(row.id)
+      apply(response)
+      setSetupId(row.id)
+      setFlash(`${row.label} reset. Enter the new OAuth client details, save, then connect.`)
+    })
+  }
 
   const openSignIn = () => {
     const base = (API || '').replace(/\/+$/, '')
@@ -317,6 +346,22 @@ export function ConnectorsPanel() {
       apply(next)
       setFlash('Mail account preference saved.')
     })
+
+  const saveSmtp = () => run('smtp-save', async () => {
+    await saveSettings({
+      smtp_host: smtp.host, smtp_port: Number(smtp.port) || 587, smtp_user: smtp.user,
+      smtp_password: smtp.password, smtp_from: smtp.from, smtp_reply_to: smtp.reply_to,
+      smtp_starttls: smtp.starttls, smtp_ssl: smtp.ssl,
+    })
+    setSmtp((state) => ({ ...state, password: '', password_set: true }))
+    await load()
+    setFlash('SMTP settings saved.')
+  })
+
+  const testSmtpConnection = () => run('smtp-test', async () => {
+    const result = await testSmtp()
+    setFlash(`SMTP connection works: ${result.host}.`)
+  })
 
   const rows = useMemo(() => data?.connectors ?? [], [data])
   const active = rows.filter((row) => row.connected)
@@ -472,6 +517,13 @@ export function ConnectorsPanel() {
                 to replace it — leave the secret blank to keep the stored one.
               </p>
             ) : null}
+            {row.kind === 'oauth' ? (
+              <div className="flex justify-end">
+                <Button variant="outline" size="sm" onClick={() => reset(row)} disabled={isBusy}>
+                  <RefreshCw className="size-3.5" /> Reset connection setup
+                </Button>
+              </div>
+            ) : null}
             {fieldKeys.map((key) => (
               <label key={key} className="block">
                 <span className="mb-1 block text-[11.5px] font-medium text-muted">
@@ -560,8 +612,8 @@ export function ConnectorsPanel() {
         <div>
           <h1 className="serif text-[22px] leading-snug tracking-[-0.01em] text-ink">Connectors</h1>
           <p className="mt-0.5 max-w-xl text-[13px] leading-relaxed text-muted">
-            Connect the services you use. Sign in with Google to send email through Gmail and
-            save files to Google Drive.
+            Connect your mailbox once, then campaigns can send approved drafts and read replies.
+            Gmail is quickest; Microsoft 365 and SMTP are available too.
           </p>
         </div>
         <Button variant="outline" size="sm" onClick={load} disabled={isBusy}>
@@ -572,8 +624,8 @@ export function ConnectorsPanel() {
       {!account?.signed_in ? (
         <div className="card flex flex-wrap items-center justify-between gap-2 px-4 py-3">
           <span className="text-[12px] leading-relaxed text-muted">
-            You are not signed in. To send email through Gmail, sign in with Google and connect
-            Gmail.
+            Gmail connection takes two steps: sign in with Google, then choose Connect on Gmail
+            and approve mail access. This is separate from the optional app account sign-in.
           </span>
           <Button variant="outline" size="sm" onClick={openSignIn}>
             Sign in with Google
@@ -594,6 +646,16 @@ export function ConnectorsPanel() {
         </div>
       ) : null}
 
+      {rows.some((row) => row.id === 'gmail' && row.connected) ? (
+        <div className="card flex flex-wrap items-center justify-between gap-3 border-good/30 px-4 py-3">
+          <div className="flex items-center gap-2 text-[12.5px] text-ink">
+            <CheckCircle2 className="size-4 text-good" /> Gmail is connected
+            {rows.find((row) => row.id === 'gmail')?.account ? ` as ${rows.find((row) => row.id === 'gmail')?.account}` : ''}.
+          </div>
+          <span className="text-[11.5px] text-muted">Campaigns will use the selected mail account.</span>
+        </div>
+      ) : null}
+
       {active.length ? (
         <section className="space-y-2">
           <h2 className="px-1 text-[11px] font-semibold uppercase tracking-[0.06em] text-faint">
@@ -608,6 +670,47 @@ export function ConnectorsPanel() {
           {active.length ? 'Not active' : 'Connectors'}
         </h2>
         <div className="space-y-2">{inactive.map(renderRow)}</div>
+      </section>
+
+      <section className="card space-y-4 p-4">
+        <div>
+          <h2 className="text-[14px] font-medium text-ink">Connect with SMTP</h2>
+          <p className="mt-1 text-[12px] leading-relaxed text-muted">
+            Use your mail provider’s SMTP details. The password is stored locally and never shown again.
+          </p>
+        </div>
+        <div className="grid gap-3 sm:grid-cols-2">
+          {([['host', 'SMTP server', 'smtp.example.com'], ['port', 'Port', '587'], ['user', 'Username', 'you@example.com'], ['from', 'Sender address', 'you@example.com'], ['reply_to', 'Reply-to address (optional)', 'you@example.com']] as const).map(([key, label, placeholder]) => (
+            <label key={key} className="block">
+              <span className="mb-1 block text-[11.5px] font-medium text-muted">{label}</span>
+              <input className={INPUT} value={smtp[key]} placeholder={placeholder}
+                type={key === 'port' ? 'number' : 'text'} autoComplete="off"
+                onChange={(event) => setSmtp((state) => ({ ...state, [key]: event.target.value }))} />
+            </label>
+          ))}
+          <label className="block">
+            <span className="mb-1 block text-[11.5px] font-medium text-muted">Password</span>
+            <input className={INPUT} type="password" value={smtp.password}
+              placeholder={smtp.password_set ? 'Saved (blank keeps it)' : 'App password'}
+              autoComplete="new-password"
+              onChange={(event) => setSmtp((state) => ({ ...state, password: event.target.value }))} />
+          </label>
+        </div>
+        <div className="flex flex-wrap gap-4 text-[12px] text-muted">
+          <label className="flex items-center gap-2"><input type="checkbox" checked={smtp.starttls}
+            onChange={(event) => setSmtp((state) => ({ ...state, starttls: event.target.checked, ssl: false }))} /> STARTTLS (usually port 587)</label>
+          <label className="flex items-center gap-2"><input type="checkbox" checked={smtp.ssl}
+            onChange={(event) => setSmtp((state) => ({ ...state, ssl: event.target.checked, starttls: false }))} /> SSL/TLS (usually port 465)</label>
+        </div>
+        <div className="flex flex-wrap gap-2">
+          <Button size="sm" onClick={saveSmtp} disabled={isBusy || !smtp.host || !smtp.from}>
+            <Save className="size-3.5" /> {busy === 'smtp-save' ? 'Saving…' : 'Save SMTP'}
+          </Button>
+          <Button variant="outline" size="sm" onClick={testSmtpConnection} disabled={isBusy || !smtp.password_set && !smtp.password}>
+            <CheckCircle2 className="size-3.5" /> {busy === 'smtp-test' ? 'Testing…' : 'Test connection'}
+          </Button>
+          <span className="self-center text-[11.5px] text-faint">{data.transport.smtp ? 'SMTP configured' : 'Not configured'}</span>
+        </div>
       </section>
 
       <div className="card flex flex-wrap items-end gap-2 p-4">

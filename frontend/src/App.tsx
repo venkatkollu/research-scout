@@ -2,6 +2,7 @@ import { useCallback, useEffect, useState } from 'react'
 import {
   ArrowUpRight,
   Clock,
+  FileText,
   LayoutDashboard,
   Menu,
   Plus,
@@ -20,10 +21,11 @@ import { ResultsView } from './components/ResultsView'
 import { RunView } from './components/RunView'
 import { SearchForm } from './components/SearchForm'
 import { SettingsView } from './components/SettingsView'
+import { TemplatesView } from './components/TemplatesView'
 import { num, timeAgo } from './lib/format'
 import type { AccountState, Job, JobRequest } from './types'
 
-type Screen = 'home' | 'run' | 'results' | 'dashboard' | 'outreach' | 'settings'
+type Screen = 'home' | 'run' | 'results' | 'dashboard' | 'outreach' | 'templates' | 'settings'
 
 const MAIN_NAV: [Screen, string, typeof Search][] = [
   ['home', 'Search', Search],
@@ -253,6 +255,23 @@ export default function App() {
       <div className="space-y-2 border-t border-line px-3 py-3">
         <button
           onClick={() => {
+            go('templates')
+            onNavigate?.()
+          }}
+          title="Email templates"
+          aria-current={screen === 'templates' ? 'page' : undefined}
+          className={`flex w-full items-center gap-2.5 rounded-md px-2.5 py-2 text-left text-[13px] transition ${
+            screen === 'templates'
+              ? 'bg-accent-soft font-medium text-accent'
+              : 'text-ink-soft hover:bg-wash hover:text-ink'
+          }`}
+        >
+          <FileText className="size-4 shrink-0" />
+          <span>Templates</span>
+        </button>
+
+        <button
+          onClick={() => {
             go('settings')
             onNavigate?.()
           }}
@@ -421,6 +440,8 @@ export default function App() {
                 />
               )}
             </main>
+          ) : screen === 'templates' ? (
+            <TemplatesView onOpenSettings={() => go('settings')} />
           ) : screen === 'settings' ? (
             <main className="w-full px-4 py-7 sm:px-6 lg:px-8">
               <SettingsView />

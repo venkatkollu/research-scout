@@ -1,5 +1,13 @@
 import { useCallback, useEffect, useState } from 'react'
-import { AlertTriangle, RefreshCw, Save, ShieldAlert } from 'lucide-react'
+import {
+  AlertTriangle,
+  CalendarClock,
+  ListChecks,
+  RefreshCw,
+  Save,
+  ShieldAlert,
+  Target,
+} from 'lucide-react'
 import {
   fetchAudit,
   fetchAutonomyHealth,
@@ -11,6 +19,9 @@ import {
 import type { AuditEntry, AutonomyPolicy } from '../api'
 import { dateTime } from '../lib/format'
 import { Button, EmptyState } from './ui'
+import { GoalsPanel } from './GoalsPanel'
+import { SchedulerPanel } from './SchedulerPanel'
+import { SetupPanel } from './SetupPanel'
 
 /** Safety controls, outbox recovery, health summary and the audit log. */
 export function AutonomyPanel() {
@@ -20,6 +31,7 @@ export function AutonomyPanel() {
   const [error, setError] = useState<string | null>(null)
   const [flash, setFlash] = useState<string | null>(null)
   const [busy, setBusy] = useState<string | null>(null)
+  const [tab, setTab] = useState<'safety' | 'goals' | 'schedules' | 'setup'>('safety')
 
   const load = useCallback(() => {
     Promise.all([fetchAutonomySettings(), fetchAudit(60), fetchAutonomyHealth()])
@@ -64,6 +76,17 @@ export function AutonomyPanel() {
         warmup_enabled: policy.warmup_enabled,
         cooldown_days: Number(policy.cooldown_days),
         bounce_rate_threshold: Number(policy.bounce_rate_threshold),
+        warmup_schedule: (policy.warmup_schedule ?? [10, 20, 40, 80, 160, 320, 640])
+          .map((value) => Number(value))
+          .filter((value) => Number.isFinite(value) && value > 0),
+        min_sends_for_bounce_rate: Number(policy.min_sends_for_bounce_rate ?? 50),
+        consecutive_bounce_limit: Number(policy.consecutive_bounce_limit ?? 3),
+        manual_review_countries: (policy.manual_review_countries ?? ['DE'])
+          .map((code) => code.trim().toUpperCase())
+          .filter(Boolean),
+        blocked_countries: (policy.blocked_countries ?? [])
+          .map((code) => code.trim().toUpperCase())
+          .filter(Boolean),
       })
       setPolicy(updated)
       setFlash('Autonomy settings saved.')
@@ -104,8 +127,53 @@ export function AutonomyPanel() {
   const outbox = (health?.outbox as Record<string, number> | undefined) ?? {}
   const goals = (health?.goals as Record<string, number> | undefined) ?? {}
 
+  const parseCodes = (value: string) =>
+    value
+      .split(',')
+      .map((code) => code.trim().toUpperCase())
+      .filter(Boolean)
+
+  const parseNumbers = (value: string) =>
+    value
+      .split(',')
+      .map((part) => Number(part.trim()))
+      .filter((part) => Number.isFinite(part) && part > 0)
+
   return (
     <div className="space-y-4">
+      <div className="flex items-center gap-1 border-b border-line" role="tablist" aria-label="Autonomy sections">
+        {([
+          ['safety', 'Safety', ShieldAlert],
+          ['goals', 'Goals', Target],
+          ['schedules', 'Schedules', CalendarClock],
+          ['setup', 'Setup & data', ListChecks],
+        ] as const).map(([key, label, Icon]) => (
+          <button
+            key={key}
+            type="button"
+            role="tab"
+            aria-selected={tab === key}
+            onClick={() => setTab(key)}
+            className={`-mb-px flex items-center gap-1.5 border-b-2 px-3 py-2 text-[13px] transition ${
+              tab === key
+                ? 'border-accent font-medium text-ink'
+                : 'border-transparent text-muted hover:text-ink'
+            }`}
+          >
+            <Icon className="size-3.5" />
+            {label}
+          </button>
+        ))}
+      </div>
+
+      {tab === 'goals' ? (
+        <GoalsPanel />
+      ) : tab === 'schedules' ? (
+        <SchedulerPanel />
+      ) : tab === 'setup' ? (
+        <SetupPanel />
+      ) : (
+        <>
       {error ? (
         <div className="card border-bad/40 px-4 py-3 text-[12.5px] text-bad">{error}</div>
       ) : null}
@@ -197,7 +265,65 @@ export function AutonomyPanel() {
               }
             />
           </label>
+          <label className="block text-[11.5px] font-medium text-muted">
+            Min sends before bounce-rate pause
+            <input
+              type="number"
+              min={1}
+              className="field mt-1 w-full py-1.5 text-[12.5px]"
+              value={policy.min_sends_for_bounce_rate ?? 50}
+              onChange={(e) =>
+                setPolicy({ ...policy, min_sends_for_bounce_rate: Number(e.target.value) })
+              }
+            />
+          </label>
+          <label className="block text-[11.5px] font-medium text-muted">
+            Consecutive hard bounces before pause
+            <input
+              type="number"
+              min={1}
+              className="field mt-1 w-full py-1.5 text-[12.5px]"
+              value={policy.consecutive_bounce_limit ?? 3}
+              onChange={(e) =>
+                setPolicy({ ...policy, consecutive_bounce_limit: Number(e.target.value) })
+              }
+            />
+          </label>
+          <label className="block text-[11.5px] font-medium text-muted sm:col-span-2">
+            Warm-up daily schedule (comma-separated)
+            <input
+              className="field mt-1 w-full py-1.5 text-[12.5px]"
+              value={(policy.warmup_schedule ?? [10, 20, 40, 80, 160, 320, 640]).join(', ')}
+              onChange={(e) => setPolicy({ ...policy, warmup_schedule: parseNumbers(e.target.value) })}
+            />
+          </label>
+          <label className="block text-[11.5px] font-medium text-muted">
+            Manual-review country codes
+            <input
+              className="field mt-1 w-full py-1.5 text-[12.5px]"
+              value={(policy.manual_review_countries ?? ['DE']).join(', ')}
+              onChange={(e) =>
+                setPolicy({ ...policy, manual_review_countries: parseCodes(e.target.value) })
+              }
+              placeholder="DE"
+            />
+          </label>
+          <label className="block text-[11.5px] font-medium text-muted">
+            Blocked country codes
+            <input
+              className="field mt-1 w-full py-1.5 text-[12.5px]"
+              value={(policy.blocked_countries ?? []).join(', ')}
+              onChange={(e) =>
+                setPolicy({ ...policy, blocked_countries: parseCodes(e.target.value) })
+              }
+              placeholder="none"
+            />
+          </label>
         </div>
+        <p className="mt-2 text-[11px] leading-relaxed text-faint">
+          Unknown countries go to manual review. Germany (DE) is on manual review by default.
+          Warm-up steps cap daily sends until the schedule ends.
+        </p>
 
         {policy.paused_campaigns.length ? (
           <div className="mt-3 rounded-md border border-warn-line bg-warn-soft px-3 py-2 text-[12px] text-warn">
@@ -290,6 +416,8 @@ export function AutonomyPanel() {
           )}
         </div>
       </section>
+        </>
+      )}
     </div>
   )
 }

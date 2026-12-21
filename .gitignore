@@ -31,3 +31,11 @@ release/windows/
 
 # staged PyInstaller backend: rebuilt by desktop/build.sh and both CI jobs
 desktop/src-tauri/resources/backend/
+
+# AI coding tool state (local only, never commit)
+/.freebuff/
+/.claude/
+/.codex/
+/.agents/
+/.opencode/
+/.aws/

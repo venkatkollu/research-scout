@@ -7,8 +7,9 @@ when you add a module, route, source, or column.
 ## Commands
 
 ```bash
-./run.sh                                  # API + web together (sets VITE_API_BASE)
-make dev                                  # same idea via Makefile/scripts/dev.sh
+./linux.sh                                # Linux/macOS API + web launcher
+windows.bat                               # Windows API + web launcher (separate command windows)
+make dev                                  # alias for ./linux.sh
 cd backend && env PYTHONPATH=. .venv/bin/python -m pytest tests -q
 cd backend && env PYTHONPATH=. .venv/bin/python scripts/smoke.py
 cd frontend && npm run build              # tsc --noEmit + vite build
@@ -21,7 +22,7 @@ release/build-windows.ps1                 # full Windows rebuild -> release/wind
 Backend must be run with `PYTHONPATH=backend`; config reads the **project-root** `.env`
 in development, or `<data>/.env` in a packaged build (`FROZEN` in `app/config.py`).
 Vite binds `localhost`/IPv6 only, so use `http://localhost:5173` (not `127.0.0.1`).
-Port 5173 is often already taken by another dev server — `WEB_PORT=5174 ./run.sh`.
+Port 5173 is often already taken by another dev server — `WEB_PORT=5174 ./linux.sh`.
 A stray `PYTHONPATH` pointing at another interpreter's site-packages breaks the
 PyInstaller analysis — `desktop/build.sh` unsets it for that reason.
 

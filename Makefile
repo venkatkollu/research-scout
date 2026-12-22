@@ -22,7 +22,7 @@ web:
 	$(WEB)
 
 dev:
-	@./scripts/dev.sh
+	@./linux.sh
 
 build:
 	cd frontend && npm run build

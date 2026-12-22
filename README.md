@@ -17,8 +17,13 @@ No API keys required for search. No paid services. Nothing scraped from Google S
 ```bash
 cp .env.example .env          # optional: put your email in CONTACT_EMAIL
 make install                  # uv sync + npm install
-make dev                      # API on :8000, UI on :5173
+./linux.sh                    # Linux/macOS: API on :8000, UI on :5173
 ```
+
+On Windows, install dependencies with `cd backend; uv sync`, then
+`cd ..\frontend; npm install`. Start both servers by double-clicking `windows.bat`.
+It opens the API and web server in separate command windows and opens the UI in your
+browser. Close both command windows to stop the servers.
 
 Open <http://localhost:5173>.
 

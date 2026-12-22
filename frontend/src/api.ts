@@ -18,6 +18,7 @@ import type {
   Paper,
   ProviderResponse,
   Researcher,
+  ResearcherProfile,
   Suppression,
   TaskState,
   Venue,
@@ -34,7 +35,16 @@ async function get<T>(path: string): Promise<T> {
   return response.json() as Promise<T>
 }
 
-export async function createJob(payload: JobRequest): Promise<{ id: string }> {
+export interface CreateJobResponse {
+  id: string
+  status?: string
+  cached?: boolean
+  stale?: boolean
+  finished_at?: number
+  refresh_id?: string | null
+}
+
+export async function createJob(payload: JobRequest): Promise<CreateJobResponse> {
   const response = await fetch(`${API}/api/jobs`, {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
@@ -51,7 +61,7 @@ export async function createJob(payload: JobRequest): Promise<{ id: string }> {
     }
     throw new Error(message)
   }
-  return response.json() as Promise<{ id: string }>
+  return response.json() as Promise<CreateJobResponse>
 }
 
 export const fetchJob = (id: string) => get<Job>(`/api/jobs/${id}`)
@@ -73,6 +83,11 @@ export interface ResultsResponse {
 
 export const fetchResults = (id: string, view: 'researchers' | 'papers') =>
   get<ResultsResponse>(`/api/jobs/${id}/results?view=${view}`)
+
+export const fetchResearcherProfile = (jobId: string, researcherId: string) =>
+  get<ResearcherProfile>(
+    `/api/jobs/${encodeURIComponent(jobId)}/researchers/${encodeURIComponent(researcherId)}/profile`,
+  )
 
 export const fetchCoverage = (id: string) => get<Coverage>(`/api/jobs/${id}/coverage`)
 

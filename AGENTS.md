@@ -154,7 +154,7 @@ flowchart LR
 | `backend/app/agents/email_search.py` | ~160 | Optional Tavily/Serper name-based email enrichment; degrades without keys |
 | `backend/app/agents/email_enrich.py` | ~430 | Free-first email agent: cross-run memory → Europe PMC IDs → ORCID → PMC full text → arXiv PDFs → every known OA PDF copy → optional web search; auto-scaled caps with a wall-clock budget per pass |
 | `backend/app/tools/base.py` | 76 | `FetchResult`, `Work`/`Article` helpers, `blank_author` (`email`, `email_source`, `affiliations`) |
-| `backend/app/tools/openalex.py` | 214 | OpenAlex works + institution data (richest affiliation/email source) |
+| `backend/app/tools/openalex.py` | 214 | OpenAlex works + institution data (richest affiliation/email source), lazy researcher profile metrics |
 | `backend/app/tools/pubmed.py` | 206 | NCBI E-utilities esearch/efetch, MEDLINE affiliations, "Electronic address" emails |
 | `backend/app/tools/arxiv.py` | 142 | arXiv Atom API |
 | `backend/app/tools/hal.py` | 110 | HAL Solr API (France) |
@@ -189,10 +189,11 @@ flowchart LR
 | `docs/EMAIL_SOURCES.md` | — | Research notes: free sources, observed yields, rejected sources |
 | `.opencode/skills/email-harvesting/SKILL.md` | — | Agent playbook for changing/debugging email harvesting |
 | `frontend/src/App.tsx` | 250 | Shell: top nav **Search · Dashboard · Outreach · Settings**, search vs run vs results, history list, outreach prefill from a finished run |
+| `frontend/src/components/QuickStart.tsx` | ~200 | Home-screen **How it works** guide: four numbered steps (search, review, sending details, outreach), live setup status from `/api/setup/status` + connector mail transport, direct buttons; collapses via `localStorage` once setup is complete |
 | `frontend/src/components/ResultsView.tsx` | ~1840 | Researcher/paper/venue tables, citation-first sort, dedicated email column, client filter (incl. with/missing email), **outreach batches** (100/300/500/600/1000, email-first ordering, full-sets summary, copy emails, batch CSV, quick + no-caps find-emails triggers), export links + **Start outreach**; a venue row opens `VenueDrawer` |
 | `frontend/src/components/SearchForm.tsx` | ~455 | Topic, years, size, source picker, deep toggle, **Email mandatory** pill (default on → `email_only`) |
 | `frontend/src/components/RunView.tsx` | 372 | Stage timeline driven by SSE events, plus the live **Visiting resources** feed (tail, host chips, stage dividers) |
-| `frontend/src/components/EvidenceDrawer.tsx` | 488 | Per-researcher evidence: sources, confidence, prominent email card, **invitation brief** (rendered template, LLM brief/JSON copy, template editor), authorship stats, per-paper byline slots |
+| `frontend/src/components/EvidenceDrawer.tsx` | 488 | Per-researcher evidence: source links, OpenAlex profile metrics, affiliation history, public email, **invitation brief**, authorship stats and per-paper byline slots |
 | `frontend/src/components/VenueDrawer.tsx` | 420 | Per-venue drawer opened from the Venues tab: the venue's researchers with public emails (filter, with-email, copy emails), its papers with every author + email, stats |
 | `frontend/src/components/CoveragePanel.tsx` | 139 | Per-source counts, failures, coverage stats |
 | `frontend/src/components/DashboardView.tsx` | ~300 | Funnel (imported → drafted → approved → sent → replied), search/campaign stats, response rate, recent activity feed |
@@ -231,6 +232,7 @@ flowchart LR
 
 `POST /api/jobs` · `GET /api/jobs` · `GET|DELETE /api/jobs/{id}` · `GET /api/countries` ·
 `GET /api/jobs/{id}/events` (SSE) · `GET .../results` · `GET .../venues` ·
+`GET /api/jobs/{id}/researchers/{researcher_id}/profile` (lazy OpenAlex author profile) ·
 `GET .../coverage` · `GET .../export` (`view=researchers|papers|venues|leads`) ·
 `GET /api/auth/{provider}/login` (popup OAuth redirect: gmail, google_drive, notion) ·
 `GET /api/auth/{provider}/callback` (state check, token exchange, `OAUTH_SUCCESS` HTML) ·
@@ -293,6 +295,9 @@ template fields; returns `warnings` naming placeholders nothing fills in) ·
   with `position` (1-based byline slot), `total_authors`, `corresponding`, venue and DOI. This
   is what the invitation brief and the drawer's byline badges read; artifacts written before it
   fall back to `papers` labels without positions.
+- `Researcher._affiliations` (API only): institution/country records observed in this run, with
+  work counts, latest publication year, and evidence kind. It exposes the affiliation history
+  behind the selected country/institution; it is not a claim of current employment.
 - Adding a field = `blank_author`/harvester → `dedupe` → `authors.py` counter → row dict →
   `export.py` column → `types.ts` → UI. Missing a step silently drops the value.
 - `author_emails` (SQLite, `store.SCHEMA`) is the cross-run **email memory**: key
@@ -353,6 +358,8 @@ template fields; returns `warnings` naming placeholders nothing fills in) ·
   the job.
 
 ## Work log (newest first)
+
+- **2026-12-18 — instant repeat search.** `POST /api/jobs` now keys each search by a canonical hash of topic, filters, sources and depth (`SearchPlan.cache_key()`). A matching finished run (`jobs.search_key`, additive column + index; old runs backfilled at startup) returns at once with `{cached: true, stale, finished_at, refresh_id}` and no new job. If the saved run is older than `search_cache_ttl_seconds` (default 24h, env `SEARCH_CACHE_TTL_SECONDS`, 0 disables) a background refresh job starts (deduplicated while one is queued/running). UI opens saved results with a notice; when a stale refresh finishes the view swaps to the fresh run. 3 tests (`test_repeat_search.py`); 270 pass (known `test_one_active_campaign_and_cooldown` still open); `npm run build` passes; verified live on the dev server: same search returned in ~0.2s with the notice.
 
 - **2026-12-18 — live reply detection: two matching paths and the one-line Gmail reply.**
   Two bugs kept a real demo campaign showing "awaiting" (and then the wrong state).

@@ -130,6 +130,7 @@ export function SearchForm({
               aria-hidden="true"
             />
             <input
+              id="topic-input"
               autoFocus
               value={topic}
               onChange={(event) => setTopic(event.target.value)}

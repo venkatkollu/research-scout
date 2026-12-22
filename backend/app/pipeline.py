@@ -112,7 +112,11 @@ def _pair_authors(local: list[dict[str, Any]], remote: list[dict[str, Any]]) -> 
     """Match the same paper's author lists across sources, which spell names differently."""
     if not local or not remote:
         return []
-    if len(local) == len(remote):
+    if len(local) == len(remote) and all(
+        name_slug(left.get("name", "")) == name_slug(right.get("name", ""))
+        or set(name_slug(left.get("name", "")).split()) == set(name_slug(right.get("name", "")).split())
+        for left, right in zip(local, remote)
+    ):
         return list(zip(local, remote))
 
     by_family: dict[str, list[dict[str, Any]]] = {}
@@ -130,8 +134,18 @@ def _pair_authors(local: list[dict[str, Any]], remote: list[dict[str, Any]]) -> 
         options = [r for r in by_family.get(slug.split()[-1], []) if id(r) not in used]
         if not options:
             continue
-        initial = slug[:1]
-        match = next((r for r in options if name_slug(r.get("name", ""))[:1] == initial), options[0])
+        exact = [r for r in options if name_slug(r.get("name", "")) == slug]
+        initial = slug.split()[0][:1]
+        by_initial = [
+            r for r in options
+            if name_slug(r.get("name", "")).split()[0][:1] == initial
+        ]
+        candidates = exact or by_initial or options
+        if len(candidates) != 1:
+            # Same-family namesakes with no unique full-name/initial match must not
+            # borrow each other's OpenAlex IDs, ORCIDs, institutions, or email.
+            continue
+        match = candidates[0]
         used.add(id(match))
         pairs.append((author, match))
     return pairs

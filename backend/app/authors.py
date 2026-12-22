@@ -13,7 +13,8 @@ from collections import Counter, defaultdict
 from datetime import datetime, timezone
 from typing import Any, Callable, Iterable
 
-from .core.countries import code_to_name
+from .core.countries import code_to_name, parse_country
+from .core.affiliations import institution_name_from_affiliation
 from .core.emails import EMAIL_SOURCE_RANK, pick_email  # noqa: F401 — re-exported for callers
 from .core.names import clean_name, clean_text, name_slug
 
@@ -60,6 +61,8 @@ def _new_cluster(author: dict[str, Any], kind: str) -> dict[str, Any]:
         "coauthors": set(),
         "institutions": Counter(),
         "institution_country": {},
+        "institution_country_years": {},
+        "institution_years": {},
         "country_votes": Counter(),
         "country_years": {},
         "country_sources": defaultdict(set),
@@ -96,18 +99,53 @@ def _add(
         cluster["corresponding"].add(work["id"])
 
     year = work.get("year") or 0
-    inst = _best_institution(author)
-    if inst:
+    institutions = [
+        item for item in author.get("institutions") or []
+        if item.get("name") or item.get("country_code")
+    ]
+    if not institutions and author.get("affiliation"):
+        raw_affiliation = author["affiliation"]
+        institution = institution_name_from_affiliation(raw_affiliation)
+        if institution:
+            institutions = [{
+                "name": institution,
+                "ror": "",
+                "openalex_id": "",
+                "country_code": parse_country(raw_affiliation) or "",
+            }]
+    # A paper can list more than one institution for an author. Retain each evidenced
+    # affiliation so the country summary and detail view do not silently drop one.
+    unique_institutions: dict[tuple[str, str, str], dict[str, Any]] = {}
+    for item in institutions:
+        signature = (
+            str(item.get("name") or ""),
+            str(item.get("ror") or ""),
+            str(item.get("openalex_id") or ""),
+        )
+        unique_institutions.setdefault(signature, item)
+    paper_country_sources: dict[str, set[str]] = defaultdict(set)
+    for inst in unique_institutions.values():
         key = (inst.get("name") or "", inst.get("ror") or "", inst.get("openalex_id") or "")
         cluster["institutions"][key] += 1
+        cluster["institution_years"][key] = max(
+            cluster["institution_years"].get(key, 0), year
+        )
         code = inst.get("country_code") or ""
         if code:
-            cluster["institution_country"][key] = code
-        if code:
-            cluster["country_votes"][code] += 1
-            cluster["country_years"][code] = max(cluster["country_years"].get(code, 0), year)
-            source = "openalex_institution" if (inst.get("ror") or inst.get("openalex_id")) else "paper_affiliation"
-            cluster["country_sources"][code].add(source)
+            known_year = cluster["institution_country_years"].get(key, -1)
+            if key not in cluster["institution_country"] or year > known_year:
+                cluster["institution_country"][key] = code
+                cluster["institution_country_years"][key] = year
+            paper_country_sources[code].add(
+                "openalex_institution" if (inst.get("ror") or inst.get("openalex_id"))
+                else "paper_affiliation"
+            )
+    # A multi-affiliated paper is one piece of publication evidence per country, even
+    # if it names several campuses in that country.
+    for code, evidence_sources in paper_country_sources.items():
+        cluster["country_votes"][code] += 1
+        cluster["country_years"][code] = max(cluster["country_years"].get(code, 0), year)
+        cluster["country_sources"][code].update(evidence_sources)
 
     if author.get("affiliation") and year >= cluster["affiliation_year"]:
         cluster["affiliation"] = author["affiliation"]
@@ -133,6 +171,8 @@ def _absorb(target: dict[str, Any], source: dict[str, Any]) -> None:
     target["papers"].update(source["papers"])
     target["coauthors"] |= source["coauthors"]
     target["institutions"].update(source["institutions"])
+    for key, year in source["institution_years"].items():
+        target["institution_years"][key] = max(target["institution_years"].get(key, 0), year)
     target["emails"].update(source["emails"])
     for email, year in source["email_years"].items():
         target["email_years"][email] = max(target["email_years"].get(email, 0), year)
@@ -141,7 +181,11 @@ def _absorb(target: dict[str, Any], source: dict[str, Any]) -> None:
             target["email_sources"].get(email, ""), source_name
         )
     for key, code in source["institution_country"].items():
-        target["institution_country"].setdefault(key, code)
+        source_year = source["institution_country_years"].get(key, 0)
+        target_year = target["institution_country_years"].get(key, -1)
+        if key not in target["institution_country"] or source_year > target_year:
+            target["institution_country"][key] = code
+            target["institution_country_years"][key] = source_year
     target["country_votes"].update(source["country_votes"])
     for code, year in source["country_years"].items():
         target["country_years"][code] = max(target["country_years"].get(code, 0), year)
@@ -418,6 +462,25 @@ def build_author_rows(
             identity_conf = 0.4
 
         venue_columns = _researcher_venue_columns(papers, venue_for_work)
+        affiliation_history = [
+            {
+                "name": key[0],
+                "ror": key[1],
+                "openalex_id": key[2],
+                "country_code": cluster["institution_country"].get(key, ""),
+                "works_count": count,
+                "last_year": cluster["institution_years"].get(key, 0) or "",
+                "source": "OpenAlex institution" if key[1] or key[2] else "Paper affiliation metadata",
+            }
+            for key, count in sorted(
+                cluster["institutions"].items(),
+                key=lambda item: (
+                    -cluster["institution_years"].get(item[0], 0),
+                    -item[1],
+                    item[0][0].casefold(),
+                ),
+            )[:12]
+        ]
 
         # Authorship: evidenced position on each paper (0-based in the work's
         # author list — the same index build_paper_rows writes to paper rows).
@@ -494,6 +557,7 @@ def build_author_rows(
             "last_updated": now,
             **venue_columns,
             "_affiliation_raw": cluster["affiliation"],
+            "_affiliations": affiliation_history,
             # API-only (never a CSV column): per-paper authorship for the
             # outreach brief — position, corresponding flag, venue, citations.
             "_paper_positions": paper_positions,

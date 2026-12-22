@@ -86,6 +86,9 @@ class Settings(BaseSettings):
     #: is high enough that "the pool" is limited by the sources, not by this number.
     max_works_cap: int = 8000
     cache_ttl_seconds: int = 7 * 24 * 3600
+    #: How long an identical search reuses its saved result before a background
+    #: refresh is started. 0 turns instant repeat search off.
+    search_cache_ttl_seconds: int = 24 * 3600
     cors_origins: str = "http://localhost:5173,http://127.0.0.1:5173,http://localhost:3000"
 
     # Free email enrichment (no keys required). Coverage is the point, so the caps

@@ -17,6 +17,7 @@ import { LoginGate } from './components/LoginGate'
 import { CampaignsView } from './components/CampaignsView'
 import { DashboardView } from './components/DashboardView'
 import { ProviderDots } from './components/ProviderDots'
+import { QuickStart } from './components/QuickStart'
 import { ResultsView } from './components/ResultsView'
 import { RunView } from './components/RunView'
 import { SearchForm } from './components/SearchForm'
@@ -62,6 +63,8 @@ export default function App() {
   const [accountReady, setAccountReady] = useState(false)
   const [showGate, setShowGate] = useState(false)
   const [sidebarOpen, setSidebarOpen] = useState(false)
+  const [savedNotice, setSavedNotice] = useState<string | null>(null)
+  const [refreshing, setRefreshing] = useState<{ sourceId: string; refreshId: string } | null>(null)
 
   useEffect(() => {
     fetchAccount()
@@ -103,10 +106,26 @@ export default function App() {
     setError(null)
     setBusy(true)
     try {
-      const { id } = await createJob(payload)
-      setJobId(id)
-      setScreen('run')
-      window.history.replaceState(null, '', `?job=${id}`)
+      const result = await createJob(payload)
+      setJobId(result.id)
+      setRefreshing(null)
+      if (result.cached) {
+        setScreen('results')
+        if (result.stale && result.refresh_id) {
+          setSavedNotice(
+            `Showing saved results from ${timeAgo(result.finished_at ?? 0)}. Refreshing in the background…`,
+          )
+          setRefreshing({ sourceId: result.id, refreshId: result.refresh_id })
+        } else {
+          setSavedNotice(
+            `Showing saved results from ${timeAgo(result.finished_at ?? 0)} — same search, no new run.`,
+          )
+        }
+      } else {
+        setSavedNotice(null)
+        setScreen('run')
+      }
+      window.history.replaceState(null, '', `?job=${result.id}`)
       setHistoryKey((value) => value + 1)
     } catch (err) {
       setError((err as Error).message)
@@ -115,8 +134,47 @@ export default function App() {
     }
   }
 
+  // A stale saved result opens at once; when its background refresh finishes, swap
+  // the view to the fresh run.
+  useEffect(() => {
+    if (!refreshing) return
+    let cancelled = false
+    const check = async () => {
+      try {
+        const next = await fetchJob(refreshing.refreshId)
+        if (cancelled) return
+        if (next.status === 'done' || next.status === 'partial') {
+          const onSource = jobId === refreshing.sourceId
+          setRefreshing(null)
+          setHistoryKey((value) => value + 1)
+          if (onSource) {
+            setSavedNotice('Results refreshed just now.')
+            setJobId(refreshing.refreshId)
+            setScreen('results')
+            window.history.replaceState(null, '', `?job=${refreshing.refreshId}`)
+          }
+        } else if (next.status === 'failed') {
+          setRefreshing(null)
+          if (jobId === refreshing.sourceId) {
+            setSavedNotice('Showing saved results. A background refresh did not complete.')
+          }
+        }
+      } catch {
+        /* transient network error; try again on the next tick */
+      }
+    }
+    void check()
+    const timer = window.setInterval(check, 3000)
+    return () => {
+      cancelled = true
+      window.clearInterval(timer)
+    }
+  }, [refreshing, jobId])
+
   const openRun = useCallback((job: Job) => {
     setJobId(job.id)
+    setSavedNotice(null)
+    setRefreshing(null)
     setScreen(job.status === 'done' || job.status === 'partial' ? 'results' : 'run')
     window.history.replaceState(null, '', `?job=${job.id}`)
   }, [])
@@ -125,6 +183,8 @@ export default function App() {
     setScreen('home')
     setJobId(null)
     setCampaignId(null)
+    setSavedNotice(null)
+    setRefreshing(null)
     setHistoryKey((value) => value + 1)
     window.history.replaceState(null, '', window.location.pathname)
   }, [])
@@ -387,6 +447,18 @@ export default function App() {
 
               <SearchForm onSubmit={start} busy={busy} error={error} />
 
+              <QuickStart
+                history={history}
+                onOpenJob={openRun}
+                onOpenSettings={() => go('settings')}
+                onOpenOutreach={() => go('outreach')}
+                onFocusTopic={() => {
+                  const input = document.getElementById('topic-input')
+                  input?.scrollIntoView({ behavior: 'smooth', block: 'center' })
+                  input?.focus()
+                }}
+              />
+
               {history.length ? (
                 <section className="mt-6">
                   <div className="mb-2 flex items-center gap-1.5 text-[11px] font-semibold uppercase tracking-[0.06em] text-muted">
@@ -419,7 +491,12 @@ export default function App() {
           ) : screen === 'run' && jobId ? (
             <RunView jobId={jobId} onDone={() => setScreen('results')} onBack={home} />
           ) : screen === 'results' && jobId ? (
-            <ResultsView jobId={jobId} onNewSearch={home} onStartOutreach={startOutreach} />
+            <ResultsView
+              jobId={jobId}
+              onNewSearch={home}
+              onStartOutreach={startOutreach}
+              savedNotice={savedNotice}
+            />
           ) : screen === 'dashboard' ? (
             <main className="w-full px-4 py-7 sm:px-6 lg:px-8">
               <DashboardView onOpenOutreach={() => go('outreach')} />

@@ -36,7 +36,7 @@ from .autonomy import queue as autonomy_queue
 from .autonomy import repo as autonomy_repo
 from .autonomy import scheduler as autonomy_scheduler
 from .core.countries import country_options
-from .core.http import close_client, fetch, post_json
+from .core.http import FetchError, close_client, fetch, post_json
 from .core import mailer, local as local_store
 from .core.local import (
     PRESETS,
@@ -55,12 +55,18 @@ from .store import (
     create_job,
     db,
     delete_job,
+    find_active_job_for_key,
+    find_cached_job,
     get_artifact,
+    get_artifact_sections,
     get_events,
     get_job,
+    jobs_missing_search_key,
     list_jobs,
     new_id,
+    set_job_search_key,
 )
+from .tools import openalex
 
 TASKS: set[asyncio.Task] = set()
 
@@ -94,9 +100,20 @@ async def _autonomy_goal_loop(stop: asyncio.Event) -> None:
             pass
 
 
+def _backfill_search_keys() -> None:
+    """Give older saved runs a cache key so repeat searches can reuse them."""
+    for row in jobs_missing_search_key():
+        try:
+            key = build_plan(row["params"]).cache_key()
+        except Exception:  # noqa: BLE001 — an old or invalid row must not block startup
+            continue
+        set_job_search_key(row["id"], key)
+
+
 @asynccontextmanager
 async def lifespan(_: FastAPI) -> AsyncIterator[None]:
     db()
+    _backfill_search_keys()
     autonomy_repo.connection()  # apply autonomy migrations (backs up first)
     autonomy_scheduler.register_defaults()
     try:
@@ -125,7 +142,7 @@ async def lifespan(_: FastAPI) -> AsyncIterator[None]:
     await close_client()
 
 
-app = FastAPI(title="Research Scout", version="0.1.0", lifespan=lifespan)
+app = FastAPI(title="Research Scout", version="0.2.0", lifespan=lifespan)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=[origin.strip() for origin in settings.cors_origins.split(",") if origin.strip()],
@@ -164,17 +181,45 @@ class JobRequest(BaseModel):
 async def create(payload: JobRequest) -> dict[str, Any]:
     raw = payload.model_dump()
     try:
-        build_plan(raw)  # validate before persisting
+        plan = build_plan(raw)  # validate before persisting
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
+    search_key = plan.cache_key()
+    ttl = settings.search_cache_ttl_seconds
+    if ttl > 0:
+        cached = find_cached_job(search_key)
+        if cached:
+            finished = float(cached.get("finished_at") or cached.get("created_at") or time.time())
+            stale = time.time() - finished >= ttl
+            refresh_id: str | None = None
+            if stale:
+                active = find_active_job_for_key(search_key)
+                if active:
+                    refresh_id = str(active["id"])
+                else:
+                    refresh_id = new_id()
+                    create_job(refresh_id, payload.topic.strip(), raw, search_key=search_key)
+                    add_event(refresh_id, "queued", "Background refresh queued")
+                    task = asyncio.create_task(run_job(refresh_id, raw))
+                    TASKS.add(task)
+                    task.add_done_callback(TASKS.discard)
+            return {
+                "id": cached["id"],
+                "status": cached["status"],
+                "cached": True,
+                "stale": stale,
+                "finished_at": finished,
+                "refresh_id": refresh_id,
+            }
+
     job_id = new_id()
-    create_job(job_id, payload.topic.strip(), raw)
+    create_job(job_id, payload.topic.strip(), raw, search_key=search_key)
     add_event(job_id, "queued", "Job queued")
     task = asyncio.create_task(run_job(job_id, raw))
     TASKS.add(task)
     task.add_done_callback(TASKS.discard)
-    return {"id": job_id, "status": "queued"}
+    return {"id": job_id, "status": "queued", "cached": False}
 
 
 @app.get("/api/countries")
@@ -251,7 +296,11 @@ async def results(
     min_citations: int = 0,
     confident_only: bool = False,
 ) -> dict[str, Any]:
-    artifact = get_artifact(job_id)
+    artifact = get_artifact_sections(
+        job_id,
+        "authors" if view == "researchers" else "papers",
+        *(('coverage',) if view == "researchers" else ()),
+    )
     if not artifact:
         job = get_job(job_id)
         if not job:
@@ -303,6 +352,32 @@ async def results(
     }
 
 
+@app.get("/api/jobs/{job_id}/researchers/{researcher_id}/profile")
+async def researcher_profile(job_id: str, researcher_id: str) -> dict[str, Any]:
+    """Fetch a researcher's additional public metrics when their drawer is opened."""
+    artifact = get_artifact_sections(job_id, "authors")
+    if not artifact:
+        if not get_job(job_id):
+            raise HTTPException(status_code=404, detail="Job not found")
+        raise HTTPException(status_code=409, detail="Search results are not ready")
+    row = next(
+        (item for item in artifact["authors"] if item.get("researcher_id") == researcher_id),
+        None,
+    )
+    if row is None:
+        raise HTTPException(status_code=404, detail="Researcher not found in this search")
+
+    profile_url = str(row.get("profile_url") or "")
+    author_id = profile_url.rsplit("/", 1)[-1] if profile_url.startswith("https://openalex.org/") else ""
+    try:
+        profile = await openalex.author_profile(author_id, str(row.get("orcid") or ""))
+    except FetchError as exc:
+        raise HTTPException(status_code=502, detail="OpenAlex profile is temporarily unavailable") from exc
+    if not profile:
+        return {"available": False, "source": "OpenAlex"}
+    return {"available": True, "source": "OpenAlex", **profile}
+
+
 @app.get("/api/jobs/{job_id}/venues")
 async def venues(
     job_id: str,
@@ -316,7 +391,7 @@ async def venues(
     min_h_index: int = 0,
     sort: str = Query(default="papers", pattern="^(papers|works|citations|h_index|name)$"),
 ) -> dict[str, Any]:
-    artifact = get_artifact(job_id)
+    artifact = get_artifact_sections(job_id, "venues")
     if not artifact:
         job = get_job(job_id)
         if not job:
@@ -862,7 +937,7 @@ async def put_email_templates(payload: TemplatesRequest) -> dict[str, str]:
 #: Placeholders `campaign_copy.values_for` actually fills. Anything else the model
 #: invents would reach a real inbox as literal text, so it is both prompted and reported.
 _TEMPLATE_PLACEHOLDERS = (
-    "first_name name institution department country topic journal top_paper last_paper "
+    "first_name name institution department country topic personalization_line journal top_paper last_paper "
     "paper_count citation_count primary_venue position orcid email invite scope url "
     "sender_name sender_title sender_email signature subject"
 )

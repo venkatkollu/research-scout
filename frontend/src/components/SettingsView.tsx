@@ -19,6 +19,7 @@ import {
 } from '../api'
 import type { WriterRow, WritersResponse } from '../api'
 import { Button } from './ui'
+import { AppearancePanel } from './AppearancePanel'
 import { BackupPanel } from './BackupPanel'
 import { ConnectorsPanel } from './ConnectorsPanel'
 import { SuppressionsPanel } from './SuppressionsPanel'
@@ -128,7 +129,7 @@ export function SettingsView() {
   const [busy, setBusy] = useState<string | null>(null)
   const [error, setError] = useState<string | null>(null)
   const [flash, setFlash] = useState<string | null>(null)
-  const [tab, setTab] = useState<'writer' | 'connectors' | 'suppressions' | 'autonomy' | 'backup'>('writer')
+  const [tab, setTab] = useState<'writer' | 'appearance' | 'connectors' | 'suppressions' | 'autonomy' | 'backup'>('writer')
 
   const applyWriters = (data: WritersResponse) => {
     setWriters(data.writers)
@@ -258,7 +259,7 @@ export function SettingsView() {
         <div>
           <h1 className="serif text-[22px] leading-snug tracking-[-0.01em] text-ink">Settings</h1>
           <p className="mt-0.5 max-w-2xl text-[13px] leading-relaxed text-muted">
-            Choose the AI writer, connect your services, and set who campaigns are sent as.
+            Choose the AI writer, theme, mail connections, and the identity campaigns are sent as.
             Connector tokens are encrypted in the local database; other secrets stay in
             <code className="font-mono text-[12px]"> data/local.json</code> (mode 0600). Secrets are
             never returned to this page.
@@ -274,11 +275,12 @@ export function SettingsView() {
       <div className="flex items-center gap-1 border-b border-line" role="tablist" aria-label="Settings sections">
         {([
           ['writer', 'AI writer'],
+          ['appearance', 'Appearance'],
           ['connectors', 'Connectors'],
           ['suppressions', 'Do not contact'],
           ['autonomy', 'Autonomy'],
           ['backup', 'Backup'],
-        ] as ['writer' | 'connectors' | 'suppressions' | 'autonomy' | 'backup', string][]).map(([key, label]) => (
+        ] as ['writer' | 'appearance' | 'connectors' | 'suppressions' | 'autonomy' | 'backup', string][]).map(([key, label]) => (
           <button
             key={key}
             type="button"
@@ -296,7 +298,9 @@ export function SettingsView() {
         ))}
       </div>
 
-      {tab === 'connectors' ? (
+      {tab === 'appearance' ? (
+        <AppearancePanel />
+      ) : tab === 'connectors' ? (
         <ConnectorsPanel />
       ) : tab === 'suppressions' ? (
         <SuppressionsPanel />

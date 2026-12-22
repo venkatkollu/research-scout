@@ -46,8 +46,8 @@ shutting the app down) stops the backend with it.
 desktop/build.sh          # frontend -> PyInstaller -> tauri build
 #   desktop/src-tauri/target/release/bundle/appimage/Research Scout-*.AppImage
 
-# Windows (run on a Windows machine)
-desktop\build.ps1         # same pipeline, bundles .msi + NSIS .exe
+# Windows (run in PowerShell on a Windows machine)
+.\release\build-windows.ps1 # full rebuild; copies .msi + installer .exe to release\windows\
 ```
 
 Requirements: `rustup` (Rust 1.77+), Node 20+, `uv`. On Linux also the Tauri system
@@ -55,8 +55,14 @@ libraries — `libwebkit2gtk-4.1-dev build-essential libayatana-appindicator3-de
 librsvg2-dev libssl-dev patchelf` (Fedora: `webkit2gtk4.1-devel gcc-c++ openssl-devel
 libappindicator-gtk3-devel librsvg2-devel patchelf`).
 
-**CI:** `.github/workflows/desktop.yml` builds both artifacts on every `v*` tag (or by
-*Run workflow*) — Linux produces the AppImage, Windows produces the `.msi` and the NSIS
+The Windows `*-setup.exe` is the installer. Run it, then launch **Research Scout** from
+the Start menu. To put it on the desktop, right-click its Start menu entry, choose
+**Open file location**, then right-click the app shortcut and choose **Send to → Desktop
+(create shortcut)**. The app and its shortcuts use the icon from
+`desktop/src-tauri/icons/icon.ico`. The `.msi` is an alternate installer.
+
+**CI:** `.github/workflows/desktop.yml` builds both artifacts on pushes, tags, or by
+*Run workflow* — Linux produces the AppImage, Windows produces the `.msi` and the NSIS
 `.exe`. `desktop/build.sh --debug` / `build.ps1 -Debug` compile without bundling, and
 `tauri dev` (from `desktop/`) hot-reloads the shell against a previously built backend.
 
@@ -122,17 +128,6 @@ DOAJ `has_apc == false`, or OpenAlex `is_in_doaj && is_oa && apc_usd == 0`. A po
 non-Diamond; anything else stays blank (never "no"). Venues merge only on a shared ISSN-L, ISSN,
 OpenAlex source ID or DOAJ ID — fuzzy name matches are proposed and flagged, never silently merged.
 
-**Emails** (`email_public`, `author_email`) come only from addresses authors already publish:
-affiliation strings in OpenAlex/PubMed/Europe PMC/Crossref, the **ORCID public record** attached to
-the author's iD (including an iD found on the author's OpenAlex record when the paper omits it),
-**PMC full text** where the corresponding-author address is linked to that author, the **paper's
-own arXiv PDF**, and the **paper's own open-access PDF** via Unpaywall's free OA-location index —
-all when the address matches that author. `email_source` / `author_email_source` says which one
-produced the address (`affiliation`, `orcid`, `pmc`, `arxiv`, `pdf`, `web`). An address is attributed to the author
-whose surname it contains, to the author flagged as corresponding, when the record marks it as an
-"electronic address", or when a given name is unique in the paper's author list; role mailboxes
-(`editor@`, `noreply@`) are dropped. No email is ever guessed or pattern-generated.
-
 Both are UTF-8 with BOM (Excel-safe) and guarded against CSV formula injection.
 
 ### The one rule that shapes the data
@@ -184,7 +179,7 @@ topic
   │              country now drops researchers whose own institution is elsewhere
   ├─ emails      published addresses only: affiliation · ORCID · PMC · arXiv · OA PDF
   ├─ venues      cluster by ISSN/OpenAlex source → OpenAlex + DOAJ metadata → Diamond rule
-  │              → one homepage per venue, HEAD verified (403 = blocked, dead links kept
+  │              → one verified homepage per venue, HEAD verified (403 = blocked, dead links kept
   │                and flagged; highest-evidence venues first, 150 per run)
   └─ export      researchers.csv · papers.csv · venues.csv · leads.csv · coverage.json
 ```
@@ -221,7 +216,7 @@ Copy `.env.example` to `.env`. All keys are optional:
 | Key | Effect if set |
 |---|---|
 | `CONTACT_EMAIL` | Polite-pool access at Crossref/OpenAlex (please set this) |
-| `OPENALEX_KEY` | 30 req/s instead of 10, and cursor paging past the 10,000th result (keyless Maximum runs still page via `page=` up to there) |
+| `OPENALEX_KEY` | 30 req/s instead of 10, and cursor paging past the 10,000th result (keyless Maximum runs still page via `page=`) |
 | `S2_API_KEY` | 1 req/s at Semantic Scholar instead of the throttled shared pool |
 | `NCBI_API_KEY` | 10 req/s for PubMed-derived calls |
 | `OPENROUTER_API_KEY`, `NVIDIA_API_KEY`, `GROQ_API_KEY` | LLM writer for drafts if set (the UI's Settings screen can store a key instead) |
@@ -238,11 +233,12 @@ Top nav: **Search · Dashboard · Outreach · Settings**. A finished run's resul
 
 ```
 create campaign  →  Generate drafts  →  Review (edit / regenerate)  →  Approve  →  Send
-   imports the       LLM if a key is       subject + body are          approval        SMTP,
-   run's people      saved, template       editable per person;        covers the      daily cap,
-   with a            otherwise             sent mail is immutable      exact text      delay
-   published email
 ```
+
+imports the       LLM if a key is       subject + body are          approval        SMTP,
+run's people      saved, template       editable per person;        covers the      daily cap,
+with a            otherwise             sent mail is immutable      exact text      delay
+published email
 
 - **Drafts** are written from the researcher's evidenced fields only — never claims the paper
   was read, accepted or reviewed, always an invitation to *consider submitting*, and always
@@ -325,8 +321,8 @@ backend/
     tools/               one module per source (openalex, arxiv, crossref, s2, europepmc,
                          pubmed, doaj, hal)
     core/                http + rate limits + cache, dedupe, countries, affiliations, names,
-                         emails, orcid, pmc, pdf, venues, workfilter (country/type filters),
-                         mailer (SMTP/IMAP), local (data/local.json: prefs + keys)
+                          emails, orcid, pmc, pdf, venues, workfilter (country/type filters),
+                          mailer (SMTP/IMAP), local (data/local.json: prefs + keys)
     authors.py           identity clustering + country resolution
     campaigns.py         outreach store: contact/message state machines, follow-ups, stats
     campaigns_runner.py  draft/send/poll/handoff workers + 60s ticker
@@ -340,7 +336,7 @@ backend/
                          new addresses back into it
 frontend/
   src/components/        SearchForm, RunView, ResultsView, EvidenceDrawer, CoveragePanel,
-                         DashboardView, CampaignsView, CampaignDetail, SettingsView
+                          DashboardView, CampaignsView, CampaignDetail, SettingsView
 ```
 
 ```bash
@@ -356,13 +352,15 @@ For an agent-facing map with the module dependency graph and a work log, see
 ## Status
 
 Done: eight live sources, dedupe, author clustering, OpenAlex identity enrichment, country
-resolution with provenance, CSV export, saved runs, SSE progress, coverage report, sortable/paginated
+resolution with provenance, CSV export, SSE progress, coverage report, sortable/paginated
 tables with confidence dots, an evidence drawer — plus reviewed outreach campaigns (draft →
 review → approve → send, IMAP reply/bounce detection, scheduled follow-ups, reply hand-off to
 a human, dashboard) configured entirely from the Settings screen.
 
 Not yet built (see `PLAN.md`): batched free-LLM query expansion and disambiguation, ORCID
 employment lookup, web enrichment for homepages/positions, saved monitors, Postgres/multi-user.
+
+---
 
 ## Attribution
 

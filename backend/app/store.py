@@ -33,7 +33,8 @@ CREATE TABLE IF NOT EXISTS jobs (
     error       TEXT,
     created_at  REAL NOT NULL,
     finished_at REAL,
-    stats       TEXT
+    stats       TEXT,
+    search_key  TEXT
 );
 CREATE TABLE IF NOT EXISTS events (
     seq     INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -207,6 +208,12 @@ def _migrate(conn: sqlite3.Connection) -> None:
             conn.execute("ALTER TABLE messages ADD COLUMN needs_review INTEGER NOT NULL DEFAULT 0")
         if "review_note" not in message_columns:
             conn.execute("ALTER TABLE messages ADD COLUMN review_note TEXT")
+    job_columns = {row["name"] for row in conn.execute("PRAGMA table_info(jobs)")}
+    if "search_key" not in job_columns:
+        conn.execute("ALTER TABLE jobs ADD COLUMN search_key TEXT")
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_jobs_search ON jobs(search_key, status, finished_at)"
+    )
     contact_columns = {row["name"] for row in conn.execute("PRAGMA table_info(contacts)")}
     if contact_columns:
         for name, ddl in (
@@ -228,12 +235,69 @@ def new_id() -> str:
 # ---------------------------------------------------------------- jobs
 
 
-def create_job(job_id: str, topic: str, params: dict[str, Any]) -> None:
+def create_job(
+    job_id: str, topic: str, params: dict[str, Any], search_key: str | None = None,
+) -> None:
     with _lock:
         db().execute(
-            "INSERT INTO jobs (id, topic, params, status, created_at) VALUES (?,?,?,?,?)",
-            (job_id, topic, json.dumps(params), "queued", time.time()),
+            "INSERT INTO jobs (id, topic, params, status, created_at, search_key)"
+            " VALUES (?,?,?,?,?,?)",
+            (job_id, topic, json.dumps(params), "queued", time.time(), search_key),
         )
+
+
+def set_job_search_key(job_id: str, search_key: str) -> None:
+    with _lock:
+        db().execute("UPDATE jobs SET search_key=? WHERE id=?", (search_key, job_id))
+
+
+def jobs_missing_search_key() -> list[dict[str, Any]]:
+    """Existing rows stored before the repeat-search cache existed."""
+    with _lock:
+        rows = db().execute(
+            "SELECT id, params FROM jobs WHERE search_key IS NULL OR search_key=''"
+        ).fetchall()
+    out = []
+    for row in rows:
+        try:
+            params = json.loads(row["params"])
+        except (TypeError, ValueError):
+            params = {}
+        out.append({"id": row["id"], "params": params})
+    return out
+
+
+def find_cached_job(search_key: str) -> dict[str, Any] | None:
+    """Newest finished run with a saved artifact for this exact search."""
+    if not search_key:
+        return None
+    with _lock:
+        row = db().execute(
+            "SELECT j.* FROM jobs j JOIN artifacts a ON a.job_id = j.id"
+            " WHERE j.search_key=? AND j.status IN ('done','partial')"
+            " ORDER BY COALESCE(j.finished_at, j.created_at) DESC LIMIT 1",
+            (search_key,),
+        ).fetchone()
+    if not row:
+        return None
+    job = dict(row)
+    job["params"] = json.loads(job["params"])
+    job["stats"] = json.loads(job["stats"]) if job["stats"] else None
+    return job
+
+
+def find_active_job_for_key(search_key: str) -> dict[str, Any] | None:
+    """A queued or running run for this search, used to avoid duplicate refreshes."""
+    if not search_key:
+        return None
+    with _lock:
+        row = db().execute(
+            "SELECT id, status FROM jobs"
+            " WHERE search_key=? AND status IN ('queued','running')"
+            " ORDER BY created_at DESC LIMIT 1",
+            (search_key,),
+        ).fetchone()
+    return dict(row) if row else None
 
 
 def update_job(job_id: str, **fields: Any) -> None:
@@ -354,6 +418,31 @@ def get_artifact(job_id: str) -> dict[str, Any] | None:
         return None
     artifact = {k: json.loads(row[k]) for k in ("authors", "papers", "coverage")}
     artifact["venues"] = json.loads(row["venues"]) if row["venues"] else []
+    artifact["schema_version"] = int(row["schema_version"] or 1)
+    return artifact
+
+
+def get_artifact_sections(job_id: str, *sections: str) -> dict[str, Any] | None:
+    """Decode only requested artifact sections for lightweight API reads.
+
+    A finished run can contain thousands of paper rows. Results endpoints should not
+    parse and allocate every table just to return one view.
+    """
+    allowed = {"authors", "papers", "coverage", "venues"}
+    requested = tuple(dict.fromkeys(sections))
+    if not requested or any(section not in allowed for section in requested):
+        raise ValueError("unknown or empty artifact section")
+    columns = ", ".join((*requested, "schema_version"))
+    with _lock:
+        row = db().execute(
+            f"SELECT {columns} FROM artifacts WHERE job_id=?", (job_id,)
+        ).fetchone()
+    if not row:
+        return None
+    artifact = {
+        section: (json.loads(row[section]) if row[section] else [])
+        for section in requested
+    }
     artifact["schema_version"] = int(row["schema_version"] or 1)
     return artifact
 

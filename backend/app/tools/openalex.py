@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import time
+import urllib.parse
 from typing import Any
 
 from ..config import settings
@@ -297,6 +298,61 @@ async def author_orcids(author_ids: list[str]) -> dict[str, str]:
             if oid and value:
                 found[oid] = value
     return found
+
+
+async def author_profile(author_id: str = "", orcid: str = "") -> dict[str, Any] | None:
+    """Read public OpenAlex author metrics and current profile metadata.
+
+    Called only when a person opens the details drawer. The response is normalized so
+    the UI can clearly label these cross-run profile values as OpenAlex data.
+    """
+    params: dict[str, Any] = {"mailto": settings.contact_email}
+    if settings.openalex_key:
+        params["api_key"] = settings.openalex_key
+    if author_id:
+        url = f"{AUTHORS_BASE}/{urllib.parse.quote(author_id, safe='')}"
+        raw, _ = await get_json(url, params=params)
+    elif orcid:
+        normalized = orcid.replace("https://orcid.org/", "").strip()
+        lookup = {**params, "filter": f"orcid:https://orcid.org/{normalized}", "per-page": 1}
+        payload, _ = await get_json(AUTHORS_BASE, params=lookup)
+        raw = next(iter(payload.get("results") or []), None)
+        if not raw:
+            return None
+    else:
+        return None
+
+    summary = raw.get("summary_stats") or {}
+    institutions = []
+    for item in raw.get("last_known_institutions") or []:
+        if not isinstance(item, dict):
+            continue
+        name = clean_text(item.get("display_name"))
+        country_code = clean_text(item.get("country_code")).upper()
+        if name or country_code:
+            institutions.append({
+                "name": name,
+                "country_code": country_code,
+                "ror": item.get("ror") or "",
+                "id": (item.get("id") or "").replace("https://openalex.org/", ""),
+            })
+    topics = []
+    for item in raw.get("topics") or []:
+        if isinstance(item, dict) and item.get("display_name"):
+            topics.append(clean_text(item["display_name"]))
+    return {
+        "id": (raw.get("id") or "").replace("https://openalex.org/", ""),
+        "display_name": clean_text(raw.get("display_name")),
+        "orcid": (raw.get("orcid") or "").replace("https://orcid.org/", ""),
+        "works_count": raw.get("works_count"),
+        "cited_by_count": raw.get("cited_by_count"),
+        "h_index": summary.get("h_index"),
+        "i10_index": summary.get("i10_index"),
+        "last_known_institutions": institutions,
+        "topics": list(dict.fromkeys(topics))[:8],
+        "updated_date": raw.get("updated_date") or "",
+        "profile_url": raw.get("id") or "",
+    }
 
 
 async def works_by_dois(dois: list[str]) -> dict[str, dict[str, Any]]:

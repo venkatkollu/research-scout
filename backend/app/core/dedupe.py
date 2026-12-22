@@ -34,6 +34,35 @@ def _has_institution_country(work: dict[str, Any]) -> bool:
     return False
 
 
+def _merge_author_affiliations(left: dict[str, Any], right: dict[str, Any]) -> tuple[list[dict], list[str]]:
+    """Keep every source-reported affiliation for the same byline author."""
+    institutions: list[dict] = []
+    seen_institutions: set[tuple[str, str, str, str]] = set()
+    for item in [*(left.get("institutions") or []), *(right.get("institutions") or [])]:
+        if not isinstance(item, dict):
+            continue
+        key = (
+            str(item.get("ror") or ""),
+            str(item.get("openalex_id") or ""),
+            name_slug(item.get("name") or ""),
+            str(item.get("country_code") or "").upper(),
+        )
+        if key in seen_institutions:
+            continue
+        seen_institutions.add(key)
+        institutions.append(item)
+
+    affiliations: list[str] = []
+    for value in [
+        left.get("affiliation"), *(left.get("affiliations") or []),
+        right.get("affiliation"), *(right.get("affiliations") or []),
+    ]:
+        text = str(value or "").strip()
+        if text and text not in affiliations:
+            affiliations.append(text)
+    return institutions, affiliations
+
+
 def _quality(work: dict[str, Any]) -> tuple[int, int]:
     base = max((SOURCE_QUALITY.get(s, 0) for s in work.get("sources", [])), default=0)
     return (base + (2 if _has_institution_country(work) else 0), work.get("citations") or 0)
@@ -42,9 +71,9 @@ def _quality(work: dict[str, Any]) -> tuple[int, int]:
 def _backfill_identity(keep: list[dict], other: list[dict]) -> list[dict]:
     """Keep the winning author list but borrow what the other source published.
 
-    Only the winning list's affiliations/institutions are kept, but an address or an
-    ORCID printed by the losing source belongs to the same paper by the same name, so
-    dropping it would throw away published evidence (and the ORCID email it unlocks).
+    Complementary affiliations/institutions, an address or an ORCID printed by the
+    other source belong to the same paper by the same name; dropping them throws away
+    evidence and can hide the author's second institution.
     """
     published = {
         name_slug(a.get("name")): a for a in other if name_slug(a.get("name"))
@@ -53,6 +82,11 @@ def _backfill_identity(keep: list[dict], other: list[dict]) -> list[dict]:
         counterpart = published.get(name_slug(author.get("name")))
         if not counterpart:
             continue
+        institutions, affiliations = _merge_author_affiliations(author, counterpart)
+        author["institutions"] = institutions
+        author["affiliations"] = affiliations
+        if not author.get("affiliation") and affiliations:
+            author["affiliation"] = affiliations[0]
         if not author.get("email") and counterpart.get("email"):
             author["email"] = counterpart["email"]
             author["email_source"] = counterpart.get("email_source") or ""
@@ -64,7 +98,7 @@ def _backfill_identity(keep: list[dict], other: list[dict]) -> list[dict]:
 
 
 def _merge_authors(primary: list[dict], secondary: list[dict]) -> list[dict]:
-    """Keep the richer author list: the one that knows institutions wins outright."""
+    """Keep the richer author list and combine matching authors' published metadata."""
     if not primary:
         return secondary
     if not secondary:
@@ -85,7 +119,8 @@ def _merge_authors(primary: list[dict], secondary: list[dict]) -> list[dict]:
                 merged.append({
                     **right,
                     **{k: v for k, v in left.items() if v not in (None, "", [])},
-                    "institutions": left.get("institutions") or right.get("institutions") or [],
+                    "institutions": _merge_author_affiliations(left, right)[0],
+                    "affiliations": _merge_author_affiliations(left, right)[1],
                     "orcid": left.get("orcid") or right.get("orcid") or "",
                     "email": email,
                     "email_source": source if email else "",
@@ -145,6 +180,12 @@ def dedupe(works: Iterable[dict[str, Any]]) -> tuple[list[dict[str, Any]], dict[
     by_doi: dict[str, int] = {}
     by_arxiv: dict[str, int] = {}
     by_title: dict[str, int] = {}
+    fuzzy_title_keys: list[str] = []
+    # The fuzzy fallback only compares records with the same year and first-author
+    # surname. Indexing that narrow candidate set avoids a full scan of every prior
+    # work for each new record (which made large searches approach O(n²)).
+    fuzzy_candidates: dict[tuple[Any, str], list[int]] = {}
+    fuzzy_members: dict[tuple[Any, str], set[int]] = {}
 
     for raw in works:
         stats["input"] += 1
@@ -175,12 +216,16 @@ def dedupe(works: Iterable[dict[str, Any]]) -> tuple[list[dict[str, Any]], dict[
             needle = title_key(work["title"])
             family = _first_surname(work)
             if family:
-                for pos, candidate in enumerate(records):
-                    if candidate.get("year") != work.get("year"):
+                for pos in fuzzy_candidates.get((work.get("year"), family), []):
+                    candidate = records[pos]
+                    # A merge can replace the primary author list. Ignore stale index
+                    # entries rather than letting a former surname create a false match.
+                    if candidate.get("year") != work.get("year") or _first_surname(candidate) != family:
                         continue
-                    if _first_surname(candidate) != family:
+                    matcher = SequenceMatcher(None, needle, fuzzy_title_keys[pos])
+                    if matcher.real_quick_ratio() < 0.94 or matcher.quick_ratio() < 0.94:
                         continue
-                    ratio = SequenceMatcher(None, needle, title_key(candidate.get("title"))).ratio()
+                    ratio = matcher.ratio()
                     if ratio >= 0.94:
                         index, stats["by_fuzzy"] = pos, stats["by_fuzzy"] + 1
                         break
@@ -188,8 +233,10 @@ def dedupe(works: Iterable[dict[str, Any]]) -> tuple[list[dict[str, Any]], dict[
         if index is None:
             records.append(work)
             index = len(records) - 1
+            fuzzy_title_keys.append(title_key(work.get("title")))
         else:
             records[index] = _merge_into(records[index], work)
+            fuzzy_title_keys[index] = title_key(records[index].get("title"))
 
         current = records[index]
         if current.get("doi"):
@@ -197,6 +244,15 @@ def dedupe(works: Iterable[dict[str, Any]]) -> tuple[list[dict[str, Any]], dict[
         if current.get("arxiv_id"):
             by_arxiv.setdefault(current["arxiv_id"], index)
         by_title.setdefault(f"{title_key(current['title'])}|{current.get('year') or ''}", index)
+        if current.get("year"):
+            family = _first_surname(current)
+            if family:
+                key = (current.get("year"), family)
+                bucket = fuzzy_candidates.setdefault(key, [])
+                members = fuzzy_members.setdefault(key, set())
+                if index not in members:
+                    bucket.append(index)
+                    members.add(index)
 
     for work in records:
         work["merged_from"] = work.get("merged_from", 1)

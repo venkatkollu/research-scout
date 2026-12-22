@@ -36,12 +36,18 @@ are bundled, and state lives in `~/.local/share/research-scout`
 ## Windows
 
 ```powershell
-release\build-windows.ps1
+.\release\build-windows.ps1
 ```
 
 Run it **on Windows** (or let CI do it): Tauri cannot cross-build an MSI/NSIS
 installer from Linux. Requires Node 20+, Rust, `uv`, and the WebView2 runtime
 (already present on Windows 10/11).
+
+The setup `.exe` in `release\windows\` is the installer. After installing, launch
+**Research Scout** from the Start menu. To create a desktop icon, right-click its
+Start menu entry, choose **Open file location**, then right-click the app shortcut
+and choose **Send to → Desktop (create shortcut)**. The installed app and shortcut
+use the project icon configured at `desktop\src-tauri\icons\icon.ico`.
 
 ## Automatic rebuilds on feature updates
 

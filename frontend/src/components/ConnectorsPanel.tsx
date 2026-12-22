@@ -249,20 +249,6 @@ export function ConnectorsPanel() {
     })
   }
 
-  const openSignIn = () => {
-    const base = (API || '').replace(/\/+$/, '')
-    const url =
-      `${base}/api/auth/google_login/login?origin=` +
-      encodeURIComponent(window.location.origin)
-    const popup = window.open(url, 'rs-google-login', popupFeatures())
-    if (!popup) {
-      setError('The browser blocked the sign-in popup. Allow popups for this page, then try again.')
-      return
-    }
-    setError(null)
-    setFlash('Sign in with Google in the popup.')
-  }
-
   const connect = (row: ConnectorRow) => {
     setMenuId(null)
     if (POPUP_FLOW.has(row.id)) {
@@ -421,7 +407,11 @@ export function ConnectorsPanel() {
                 </>
               ) : (
                 <Button size="sm" onClick={() => connect(row)} disabled={isBusy}>
-                  {busy === `connect-${row.id}` ? 'Waiting…' : 'Connect'}
+                  {busy === `connect-${row.id}`
+                    ? 'Waiting…'
+                    : row.id === 'gmail'
+                      ? 'Sign in with Google'
+                      : 'Connect'}
                 </Button>
               )
             ) : row.connected ? (
@@ -506,6 +496,13 @@ export function ConnectorsPanel() {
 
         {open ? (
           <div className="space-y-3 border-t border-line px-4 py-3">
+            {row.id === 'gmail' && !hasOAuthApp ? (
+              <p className="text-[11.5px] leading-relaxed text-muted">
+                If OAuth is not set up yet: create a Google OAuth client, enable the Gmail API, and add the
+                redirect URI shown below. Save the client ID and secret here; after that, Gmail
+                connects with one Google sign-in.
+              </p>
+            ) : null}
             {row.connected && row.shared_with.length ? (
               <p className="text-[11.5px] text-faint">
                 Shares the Google sign-in with {row.shared_with.join(' and ')}.
@@ -613,7 +610,8 @@ export function ConnectorsPanel() {
           <h1 className="serif text-[22px] leading-snug tracking-[-0.01em] text-ink">Connectors</h1>
           <p className="mt-0.5 max-w-xl text-[13px] leading-relaxed text-muted">
             Connect your mailbox once, then campaigns can send approved drafts and read replies.
-            Gmail is quickest; Microsoft 365 and SMTP are available too.
+            For Gmail, use its Google sign-in button below; it connects the mailbox and signs you
+            into Research Scout in one step. Microsoft 365 and SMTP are available too.
           </p>
         </div>
         <Button variant="outline" size="sm" onClick={load} disabled={isBusy}>
@@ -621,21 +619,11 @@ export function ConnectorsPanel() {
         </Button>
       </div>
 
-      {!account?.signed_in ? (
-        <div className="card flex flex-wrap items-center justify-between gap-2 px-4 py-3">
-          <span className="text-[12px] leading-relaxed text-muted">
-            Gmail connection takes two steps: sign in with Google, then choose Connect on Gmail
-            and approve mail access. This is separate from the optional app account sign-in.
-          </span>
-          <Button variant="outline" size="sm" onClick={openSignIn}>
-            Sign in with Google
-          </Button>
-        </div>
-      ) : (
+      {account?.signed_in ? (
         <p className="text-[12px] text-faint">
           Signed in as <span className="text-muted">{account.user?.email}</span>
         </p>
-      )}
+      ) : null}
 
       {error ? (
         <div className="card border-bad/40 px-4 py-3 text-[12.5px] text-bad">{error}</div>

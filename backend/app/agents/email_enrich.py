@@ -309,14 +309,20 @@ async def enrich_from_pmc(
             failures = 0
             entries = pmc.extract_author_emails(xml_text)
             for entry in entries:
-                for author in work.get("authors") or []:
-                    if author.get("email"):
-                        continue
-                    if same_person(author.get("name", ""), entry["name"]):
-                        author["email"] = entry["email"]
-                        author["email_source"] = "pmc"
-                        gained += 1
-                        break
+                authors = work.get("authors") or []
+                entry_slug = name_slug(entry["name"])
+                exact = [author for author in authors
+                         if name_slug(author.get("name", "")) == entry_slug]
+                matches = exact or [author for author in authors
+                                    if same_person(author.get("name", ""), entry["name"])]
+                # PMC contributor names can be abbreviated. A surname plus initial is
+                # not enough when a paper has multiple matching authors; leave that
+                # email unattributed instead of assigning it to the first candidate.
+                author = matches[0] if len(matches) == 1 else None
+                if author is not None and not author.get("email"):
+                    author["email"] = entry["email"]
+                    author["email_source"] = "pmc"
+                    gained += 1
 
     await asyncio.gather(
         *(process(work, oid) for work, oid in candidates),

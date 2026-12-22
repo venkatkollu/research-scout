@@ -1,5 +1,6 @@
-import { ArrowUpRight, Braces, Clipboard, Mail, Pencil, RotateCcw, X } from 'lucide-react'
-import { useState } from 'react'
+import { ArrowUpRight, Braces, Clipboard, Loader2, Mail, Pencil, RotateCcw, X } from 'lucide-react'
+import { useEffect, useState } from 'react'
+import { fetchResearcherProfile } from '../api'
 import {
   EMAIL_SOURCE_LABELS,
   EMAIL_SOURCE_SHORT,
@@ -23,19 +24,70 @@ import {
   renderTemplate,
   saveTemplate,
 } from '../lib/brief'
-import type { Researcher } from '../types'
+import type { Researcher, ResearcherProfile } from '../types'
 import { Badge, ConfidenceChip } from './ui'
 
-export function EvidenceDrawer({ researcher, onClose }: { researcher: Researcher; onClose: () => void }) {
+/** Clear byline label for one paper, e.g. "2nd author of 5" or "5th (last) author of 5". */
+function bylineLabel(position: number, total: number): string {
+  const label = ordinal(position)
+  if (!label) return 'Position unknown'
+  if (!total || total < 1) return `${label} author`
+  if (total === 1) return 'Sole author'
+  if (position === total) return `${label} (last) author of ${total}`
+  return `${label} author of ${total}`
+}
+
+/** Turn "1st×2 · last×1" into "1st author ×2 · last author ×1" for reading. */
+function bylineSummary(summary: string): string {
+  return summary
+    .split('·')
+    .map((part) =>
+      part
+        .trim()
+        .replace(/^(1st|2nd|3rd|last|middle)×/, (_match, slot: string) => `${slot} author ×`),
+    )
+    .filter(Boolean)
+    .join(' · ')
+}
+
+export function EvidenceDrawer({
+  jobId,
+  researcher,
+  onClose,
+}: {
+  jobId: string
+  researcher: Researcher
+  onClose: () => void
+}) {
   const [copied, setCopied] = useState(false)
   const [briefCopied, setBriefCopied] = useState(false)
   const [jsonCopied, setJsonCopied] = useState(false)
   const [editingTemplate, setEditingTemplate] = useState(false)
   const [template, setTemplate] = useState(loadTemplate)
+  const [profile, setProfile] = useState<ResearcherProfile | null>(null)
+  const [profileFor, setProfileFor] = useState('')
+  const [profileError, setProfileError] = useState(false)
   const papers = splitList(researcher.papers, '|')
   const topics = splitList(researcher.topics, ';')
   const positions = researcher._paper_positions ?? []
   const rendered = renderTemplate(template, briefFields(researcher))
+  const profileReady = profileFor === researcher.researcher_id
+  const profileLoading = !profileReady && !profileError
+
+  useEffect(() => {
+    let cancelled = false
+    setProfile(null)
+    setProfileFor('')
+    setProfileError(false)
+    fetchResearcherProfile(jobId, researcher.researcher_id)
+      .then((value) => {
+        if (cancelled) return
+        setProfile(value)
+        setProfileFor(researcher.researcher_id)
+      })
+      .catch(() => !cancelled && setProfileError(true))
+    return () => { cancelled = true }
+  }, [jobId, researcher.researcher_id])
 
   const copy = async () => {
     const line = [researcher.full_name, researcher.institution, researcher.email_public, researcher.country]
@@ -80,7 +132,7 @@ export function EvidenceDrawer({ researcher, onClose }: { researcher: Researcher
         role="dialog"
         aria-modal="true"
         aria-label={`Researcher details: ${researcher.full_name}`}
-        className="slide-in relative flex h-full w-full flex-col overflow-hidden bg-surface"
+        className="slide-in relative flex h-full w-full max-w-5xl flex-col overflow-hidden bg-surface shadow-2xl"
       >
         <header className="flex items-start justify-between gap-4 border-b border-line bg-surface px-4 py-4 sm:px-8 lg:px-12">
           <div className="min-w-0">
@@ -104,10 +156,22 @@ export function EvidenceDrawer({ researcher, onClose }: { researcher: Researcher
         <div className="grid w-full gap-x-8 gap-y-7 px-4 py-7 sm:px-8 lg:grid-cols-2 lg:px-12">
           <div className="flex flex-wrap items-center gap-2 lg:col-span-2">
             <ConfidenceChip value={researcher.identity_confidence} />
-            <span className="num text-[11px] text-muted">
-              identity {researcher.identity_confidence?.toFixed(2)}
+            <span
+              className="text-[11px] text-muted"
+              title="A rule-based tier from the identifier and affiliation evidence; it is not a calibrated probability."
+            >
+              identity match · heuristic
             </span>
-            {researcher.orcid ? <Badge title={researcher.orcid}>ORCID {researcher.orcid}</Badge> : null}
+            {researcher.orcid ? (
+              <a
+                href={researcher.orcid.startsWith('http') ? researcher.orcid : `https://orcid.org/${researcher.orcid}`}
+                target="_blank"
+                rel="noreferrer"
+                className="inline-flex items-center gap-1 rounded-sm border border-line-strong bg-paper px-1.5 py-px text-[10px] font-semibold uppercase tracking-[0.03em] text-accent hover:underline"
+              >
+                ORCID {researcher.orcid.replace(/^https?:\/\/orcid\.org\//i, '')} <ArrowUpRight className="size-3" />
+              </a>
+            ) : null}
             {researcher.profile_url ? (
               <a
                 href={researcher.profile_url}
@@ -118,7 +182,100 @@ export function EvidenceDrawer({ researcher, onClose }: { researcher: Researcher
                 OpenAlex <ArrowUpRight className="size-3" />
               </a>
             ) : null}
+            {splitList(researcher.name_variants, ';').filter((name) => name !== researcher.full_name).length ? (
+              <div className="mt-2 flex flex-wrap items-center gap-1.5 lg:col-span-2">
+                <span className="text-[10.5px] text-muted">Other name forms in records:</span>
+                {splitList(researcher.name_variants, ';')
+                  .filter((name) => name !== researcher.full_name)
+                  .map((name) => <Badge key={name}>{name}</Badge>)}
+              </div>
+            ) : null}
           </div>
+
+          <section className="rounded-sm border border-line bg-paper p-3.5 lg:col-span-2">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <h3 className="text-[10px] font-semibold uppercase tracking-[0.07em] text-muted">
+                OpenAlex researcher profile
+              </h3>
+              {profile?.profile_url ? (
+                <a
+                  href={profile.profile_url}
+                  target="_blank"
+                  rel="noreferrer"
+                  className="inline-flex items-center gap-1 text-[11px] text-accent hover:underline"
+                >
+                  View source <ArrowUpRight className="size-3" />
+                </a>
+              ) : null}
+            </div>
+            {profileLoading ? (
+              <p className="mt-2 inline-flex items-center gap-2 text-[12px] text-muted">
+                <Loader2 className="size-3.5 animate-spin" /> Loading public profile metrics…
+              </p>
+            ) : profileError ? (
+              <p className="mt-2 text-[12px] text-muted">
+                OpenAlex profile details could not be loaded. The search evidence below is still available.
+              </p>
+            ) : profile?.available ? (
+              <>
+                {profile.display_name ? (
+                  <p className="mt-2 text-[11.5px] text-muted">
+                    OpenAlex name: <span className="font-medium text-ink">{profile.display_name}</span>
+                    {profile.orcid ? <span className="ml-2 font-mono text-[10.5px]">ORCID {profile.orcid}</span> : null}
+                  </p>
+                ) : null}
+                <dl className="mt-2 grid grid-cols-2 gap-2 sm:grid-cols-4">
+                  {[
+                    ['Works', profile.works_count],
+                    ['Citations', profile.cited_by_count],
+                    ['h-index', profile.h_index],
+                    ['i10-index', profile.i10_index],
+                  ].map(([label, value]) => (
+                    <div key={label} className="rounded-sm border border-line bg-surface px-2.5 py-2">
+                      <dt className="text-[10px] uppercase tracking-wide text-muted">{label}</dt>
+                      <dd className="num mt-0.5 text-[15px] text-ink">
+                        {typeof value === 'number' ? num(value) : '—'}
+                      </dd>
+                    </div>
+                  ))}
+                </dl>
+                {profile.last_known_institutions?.length ? (
+                  <div className="mt-3">
+                    <p className="text-[10px] font-semibold uppercase tracking-wide text-muted">
+                      OpenAlex listed affiliations
+                    </p>
+                    <div className="mt-1 flex flex-wrap gap-1.5">
+                      {profile.last_known_institutions.map((item) => (
+                        <span
+                          key={`${item.id}-${item.name}`}
+                          className="rounded-sm border border-line-strong bg-surface px-2 py-1 text-[11px] text-ink-soft"
+                        >
+                          {item.name || 'Institution'}{item.country_code ? ` · ${item.country_code}` : ''}
+                        </span>
+                      ))}
+                    </div>
+                  </div>
+                ) : null}
+                {profile.topics?.length ? (
+                  <div className="mt-3 flex flex-wrap gap-1.5">
+                    {profile.topics.map((item) => (
+                      <span key={item} className="rounded-full bg-accent-soft px-2 py-0.5 text-[10.5px] text-accent">
+                        {item}
+                      </span>
+                    ))}
+                  </div>
+                ) : null}
+                <p className="mt-2 text-[10.5px] leading-relaxed text-muted">
+                  OpenAlex profile totals are broader than this search and may update independently.
+                  {profile.updated_date ? ` Profile record updated ${profile.updated_date}.` : ''}
+                </p>
+              </>
+            ) : (
+              <p className="mt-2 text-[12px] text-muted">
+                No linked OpenAlex author profile was found. Use the ORCID and paper links below to verify identity.
+              </p>
+            )}
+          </section>
 
           <section className="rounded-sm border border-line bg-paper p-3.5">
             <div className="flex items-center justify-between gap-3">
@@ -256,7 +413,8 @@ export function EvidenceDrawer({ researcher, onClose }: { researcher: Researcher
             </dl>
             {researcher.author_position_summary ? (
               <p className="mt-1.5 text-[11px] leading-relaxed text-muted">
-                Byline distribution {researcher.author_position_summary} — {positionPhrase(researcher)}.
+                Byline positions: {bylineSummary(researcher.author_position_summary)} —{' '}
+                {positionPhrase(researcher)}.
               </p>
             ) : null}
           </section>
@@ -301,9 +459,29 @@ export function EvidenceDrawer({ researcher, onClose }: { researcher: Researcher
               </dl>
             </div>
             <p className="mt-2 text-[11px] leading-relaxed text-muted">
-              Country is the country of the researcher's institution, not their nationality. Multi-affiliation
-              authors resolve to the most recent affiliation we can evidence.
+              This is publication affiliation metadata, not nationality or a verified current appointment.
+              The country follows the latest publication-year evidence; the displayed institution is the
+              most frequently reported institution in that country.
             </p>
+            {researcher._affiliations?.length ? (
+              <details className="mt-2 rounded-sm border border-line bg-paper px-3 py-2">
+                <summary className="cursor-pointer text-[11px] font-medium text-accent">
+                  Affiliation evidence from this run ({researcher._affiliations.length})
+                </summary>
+                <ul className="mt-2 space-y-1.5">
+                  {researcher._affiliations.map((item) => (
+                    <li key={`${item.name}-${item.country_code}-${item.openalex_id}`} className="flex flex-wrap justify-between gap-x-4 gap-y-0.5 border-t border-line pt-1.5 text-[11px]">
+                      <span className="text-ink-soft">
+                        {item.name || 'Institution not named'}{item.country_code ? ` · ${item.country_code}` : ''}
+                      </span>
+                      <span className="num text-muted">
+                        {item.works_count} works · latest {item.last_year || 'year unknown'} · {item.source}
+                      </span>
+                    </li>
+                  ))}
+                </ul>
+              </details>
+            ) : null}
           </section>
 
           {researcher.primary_venue ? (
@@ -413,9 +591,8 @@ export function EvidenceDrawer({ researcher, onClose }: { researcher: Researcher
                         {item.title}
                         {item.year ? ` (${item.year})` : ''}
                       </span>
-                      <Badge title={`Author ${item.position} of ${item.total_authors} on this paper`}>
-                        {ordinal(item.position)}
-                        {item.total_authors > 1 ? ` of ${item.total_authors}` : ''}
+                      <Badge title={`Author position ${item.position} of ${item.total_authors} on this paper`}>
+                        {bylineLabel(item.position, item.total_authors)}
                       </Badge>
                     </div>
                     <div className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[10.5px] text-faint">

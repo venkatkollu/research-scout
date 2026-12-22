@@ -9,6 +9,7 @@ import {
   ExternalLink,
   FileText,
   Globe2,
+  History,
   Loader2,
   Mail,
   MailPlus,
@@ -505,16 +506,20 @@ export function ResultsView({
   jobId,
   onNewSearch,
   onStartOutreach,
+  savedNotice,
 }: {
   jobId: string
   onNewSearch: () => void
   onStartOutreach?: () => void
+  savedNotice?: string | null
 }) {
   const [tab, setTab] = useState<Tab>('researchers')
   const [job, setJob] = useState<Job | null>(null)
   const [researchers, setResearchers] = useState<Researcher[]>([])
   const [papers, setPapers] = useState<Paper[]>([])
   const [venues, setVenues] = useState<Venue[]>([])
+  const [papersLoadedFor, setPapersLoadedFor] = useState('')
+  const [venuesLoadedFor, setVenuesLoadedFor] = useState('')
   const [coverage, setCoverage] = useState<Coverage | null>(null)
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState<string | null>(null)
@@ -593,15 +598,11 @@ export function ResultsView({
     setLoading(true)
     Promise.all([
       fetchResults(jobId, 'researchers'),
-      fetchResults(jobId, 'papers'),
       fetchJob(jobId),
-      fetchVenues(jobId),
     ])
-      .then(([people, works, detail, venueResponse]) => {
+      .then(([people, detail]) => {
         if (cancelled) return
         setResearchers(people.rows as Researcher[])
-        setPapers(works.rows as Paper[])
-        setVenues(venueResponse.rows)
         setCoverage(people.coverage ?? null)
         setJob(detail)
       })
@@ -611,6 +612,44 @@ export function ResultsView({
       cancelled = true
     }
   }, [jobId, reloadKey])
+
+  // Paper rows are by far the largest result payload. Fetch them only when that tab
+  // is opened; the first useful researcher view can then render without waiting for
+  // a second full table to download and decode.
+  const loadMarker = `${jobId}:${reloadKey}`
+  useEffect(() => {
+    if (tab !== 'papers' || papersLoadedFor === loadMarker) return
+    let cancelled = false
+    setLoading(true)
+    fetchResults(jobId, 'papers')
+      .then((response) => {
+        if (!cancelled) {
+          setPapers(response.rows as Paper[])
+          setPapersLoadedFor(loadMarker)
+        }
+      })
+      .catch((err: Error) => !cancelled && setError(err.message))
+      .finally(() => !cancelled && setLoading(false))
+    return () => { cancelled = true }
+  }, [jobId, tab, reloadKey, loadMarker, papersLoadedFor])
+
+  useEffect(() => {
+    if (tab !== 'venues' || venuesLoadedFor === loadMarker) return
+    let cancelled = false
+    setLoading(true)
+    Promise.all([fetchVenues(jobId), fetchResults(jobId, 'papers')])
+      .then(([response, paperResponse]) => {
+        if (!cancelled) {
+          setVenues(response.rows)
+          setVenuesLoadedFor(loadMarker)
+          setPapers(paperResponse.rows as Paper[])
+          setPapersLoadedFor(loadMarker)
+        }
+      })
+      .catch((err: Error) => !cancelled && setError(err.message))
+      .finally(() => !cancelled && setLoading(false))
+    return () => { cancelled = true }
+  }, [jobId, tab, reloadKey, loadMarker, venuesLoadedFor])
 
   useEffect(() => {
     const node = tableRef.current
@@ -1081,6 +1120,16 @@ export function ResultsView({
             </div>
           </div>
 
+          {savedNotice ? (
+            <p
+              className="mt-2 inline-flex items-center gap-1.5 rounded-sm border border-info-line bg-accent-soft px-2.5 py-1 text-[11.5px] text-accent"
+              role="status"
+            >
+              <History className="size-3.5 shrink-0" aria-hidden="true" />
+              {savedNotice}
+            </p>
+          ) : null}
+
           {sheetMsg ? (
             <p className="mt-2 break-all text-[11.5px] text-muted">{sheetMsg}</p>
           ) : null}
@@ -1089,8 +1138,8 @@ export function ResultsView({
             {(
               [
                 ['researchers', `Researchers (${num(researchers.length)})`],
-                ['papers', `Papers (${num(papers.length)})`],
-                ['venues', `Venues (${num(venues.length)})`],
+                ['papers', papersLoadedFor === loadMarker ? `Papers (${num(papers.length)})` : 'Papers'],
+                ['venues', venuesLoadedFor === loadMarker ? `Venues (${num(venues.length)})` : 'Venues'],
                 ['coverage', 'Coverage'],
               ] as [Tab, string][]
             ).map(([key, label]) => (
@@ -1863,7 +1912,7 @@ export function ResultsView({
         )}
       </main>
 
-      {selected ? <EvidenceDrawer researcher={selected} onClose={() => setSelected(null)} /> : null}
+      {selected ? <EvidenceDrawer jobId={jobId} researcher={selected} onClose={() => setSelected(null)} /> : null}
       {selectedVenue && tab === 'venues' ? (
         <VenueDrawer
           venue={selectedVenue}

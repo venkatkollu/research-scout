@@ -65,6 +65,32 @@ export interface PaperPosition {
   corresponding: boolean
 }
 
+export interface ResearcherAffiliation {
+  name: string
+  ror: string
+  openalex_id: string
+  country_code: string
+  works_count: number
+  last_year: number | string
+  source: string
+}
+
+export interface ResearcherProfile {
+  available: boolean
+  source: string
+  id?: string
+  display_name?: string
+  orcid?: string
+  works_count?: number | null
+  cited_by_count?: number | null
+  h_index?: number | null
+  i10_index?: number | null
+  last_known_institutions?: { name: string; country_code: string; ror: string; id: string }[]
+  topics?: string[]
+  updated_date?: string
+  profile_url?: string
+}
+
 export interface Researcher {
   researcher_id: string
   full_name: string
@@ -114,6 +140,8 @@ export interface Researcher {
   /** Semicolon-separated venue ids of every venue this researcher published in (API only). */
   _venue_ids?: string
   _affiliation_raw?: string
+  /** Institution/country evidence summarized from this run's papers (API only). */
+  _affiliations?: ResearcherAffiliation[]
   /** Per-paper authorship for the outreach brief (API only, never a CSV column). */
   _paper_positions?: PaperPosition[]
 }

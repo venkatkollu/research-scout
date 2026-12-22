@@ -37,7 +37,9 @@ from .outreach import INVITE_KINDS, parse_draft
 _TIMEOUT = 45.0
 
 SYSTEM_PROMPT = (
-    "You draft one short, honest outreach email on behalf of a scholarly journal. "
+    "You draft polished, concise, professional outreach on behalf of a scholarly journal. "
+    "Use a respectful, measured editorial-office tone: specific, courteous, and easy to answer; "
+    "avoid flattery, sales language, pressure, and generic filler. "
     "Plain text only: no markdown, no placeholders such as [Name], no bullet lists, "
     "no invented facts, no superlatives (innovative, groundbreaking, esteemed, "
     "world-class), no exclamation marks. "
@@ -47,7 +49,7 @@ SYSTEM_PROMPT = (
 INITIAL_PROMPT = """Write one invitation email.
 
 Recipient: {name}{affiliation}{area}
-Their recent work (context only — never quote or characterise a specific finding):
+Their recent work (metadata context only; do not imply that the paper was read):
 {titles}
 
 The invitation: ask whether they would be willing to submit {invite} to {journal}.
@@ -55,9 +57,13 @@ The invitation: ask whether they would be willing to submit {invite} to {journal
 
 Rules:
 - Subject: at most 90 characters, specific, no spam words, no "Dear Editor".
-- Body: at most 170 words, greeting "Dear {greeting},", one short paragraph on why we
-  are writing (their research area), one short paragraph making the invitation, then
-  a polite close.
+- Body: at most 150 words, greeting "Dear {greeting},"; briefly explain the factual
+  reason for contacting them using the listed research area or one exact publication
+  title, then make the invitation and close politely. If no specific evidence is
+  supplied, keep the rationale general rather than inventing personalization.
+- Mention a publication title only as a title listed in bibliographic metadata. Do not
+  claim to have read it, praise it, or describe its findings.
+- Claim that the work fits the journal's scope only when an explicit scope is supplied.
 - Never imply their paper was accepted, selected, reviewed or read by us. This is an
   invitation to submit, and the decision to submit is theirs.
 - End with one line offering an opt-out: reply "unsubscribe" to stop further messages.
@@ -113,6 +119,13 @@ def values_for(row: dict[str, Any], config: dict[str, Any], topic: str) -> dict[
     sender_title = str(config.get("sender_title") or "").strip()
     sender_email = str(config.get("sender_email") or "").strip()
     primary_venue = str(row.get("primary_venue") or "").strip()
+    topic_value = str(row.get("primary_topic") or "").strip() or topic or "your research area"
+    publication_line = (
+        f'Our bibliographic records list “{titles[0][:180]}” among your recent publications. '
+        f"Your listed research area is {topic_value}."
+        if titles else
+        f"Your published work in {topic_value} prompted this invitation."
+    )
     signature = "\n".join(part for part in (sender_name, sender_title, journal, sender_email) if part)
     return {
         "name": name or "Researcher",
@@ -121,7 +134,8 @@ def values_for(row: dict[str, Any], config: dict[str, Any], topic: str) -> dict[
         "department": str(row.get("department") or ""),
         "country": str(row.get("country") or ""),
         "country_code": str(row.get("country_code") or ""),
-        "topic": str(row.get("primary_topic") or "").strip() or topic or "your research",
+        "topic": topic_value,
+        "personalization_line": publication_line,
         "journal": journal,
         "top_paper": (titles[0] if titles else "")[:180],
         "last_paper": (titles[-1] if titles else "")[:180],

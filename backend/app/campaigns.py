@@ -38,17 +38,16 @@ DEFAULT_SUBJECT = "A submission invitation from {journal}: {topic}"
 DEFAULT_BODY = """\
 Dear {first_name},
 
-I’m {sender_name}, writing on behalf of {journal}. I’m reaching out because your \
-published work in {topic} may be relevant to the journal.
+I’m {sender_name}, writing on behalf of {journal}. {personalization_line}
 
-Would you consider submitting a {invite} for consideration? {scope} The choice to \
-submit is entirely yours, and every submission is assessed through the journal’s usual \
-editorial process. No invitation guarantees acceptance.
+We would be pleased to consider a {invite} submission in this area. {scope} All \
+submissions are assessed through the journal’s usual editorial process; this \
+invitation does not imply acceptance or guarantee an outcome.
 
-If you’d like to explore this, reply and I’ll send the author guidelines and details \
-about the submission process. {url}
+If this may be of interest, reply to this message and I will send the author guidelines \
+and submission information. {url}
 
-Thank you for considering it.
+Thank you for your time and consideration.
 
 Best regards,
 {signature}

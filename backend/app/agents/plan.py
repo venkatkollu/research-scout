@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 import re
 from dataclasses import dataclass, field
 from typing import Any
@@ -85,6 +87,32 @@ class SearchPlan:
             "email_only": self.email_only,
             "depth": self.depth,
         }
+
+    def cache_key(self) -> str:
+        """Stable key for an identical search: same topic, filters and depth.
+
+        Keywords are derived from the topic and ignored, and list order does not
+        matter, so "Perovskite" with the same options hits the same saved run.
+        Bump the version when result building changes in a way that should
+        invalidate old saved searches.
+        """
+        payload = {
+            "v": 1,
+            "topic": self.topic.casefold(),
+            "year_from": self.year_from,
+            "year_to": self.year_to,
+            "max_works": self.max_works,
+            "min_papers": self.min_papers,
+            "sources": sorted(self.sources),
+            "venue_enrich": bool(self.venue_enrich),
+            "countries": sorted(self.countries),
+            "work_types": sorted(self.work_types),
+            "email_only": bool(self.email_only),
+            "depth": self.depth,
+            "deep": bool(self.deep),
+        }
+        encoded = json.dumps(payload, sort_keys=True, separators=(",", ":"))
+        return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
 
 
 def normalize_topic(topic: str) -> str:
